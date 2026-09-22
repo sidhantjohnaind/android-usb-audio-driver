@@ -40,6 +40,7 @@ class UsbDeviceReceiver(
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var isPolling = false
+    private var lastPermissionRequestTime = 0L
 
     // Real-time audio hardware callback from Android AudioManager
     private val audioDeviceCallback = object : AudioDeviceCallback() {
@@ -290,6 +291,11 @@ class UsbDeviceReceiver(
             android.util.Log.i("BitPerfectDriver", "checkAndRequestDevice: already has permission, opening ${device.productName}")
             handleDeviceConnected(device)
         } else {
+            val now = System.currentTimeMillis()
+            if (now - lastPermissionRequestTime < 4000L) {
+                return
+            }
+            lastPermissionRequestTime = now
             android.util.Log.i("BitPerfectDriver", "checkAndRequestDevice: requesting USB permission for ${device.productName}")
             val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
