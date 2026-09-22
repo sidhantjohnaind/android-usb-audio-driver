@@ -1,0 +1,14 @@
+<resources>
+    <string name="app_name">Bit-Perfect Player</string>
+    <string name="header_subtitle">Direct User-Space USB Audio Driver</string>
+    <string name="dac_status_title">USB DAC HARDWARE</string>
+    <string name="no_dac_connected">No USB DAC Attached</string>
+    <string name="connect_dac_prompt">Connect USB DAC via OTG cable to begin bit-perfect playback</string>
+    <string name="bit_perfect_badge">BIT-PERFECT DIRECT (BYPASS FLINGER)</string>
+    <string name="no_track_loaded">No Audio Track Selected</string>
+    <string name="btn_select_flac">📂 OPEN</string>
+    <string name="btn_play">PLAY</string>
+    <string name="btn_pause">PAUSE</string>
+    <string name="btn_stop">STOP</string>
+    <string name="btn_dac_info">DAC INSPECTOR</string>
+</resources>

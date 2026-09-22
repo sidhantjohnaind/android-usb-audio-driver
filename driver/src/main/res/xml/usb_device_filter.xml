@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Filter for Moondrop / TTGK USB DACs (VID: 0x3302 = 13058, PID: 0x20C1 = 8385) -->
+    <usb-device vendor-id="13058" product-id="8385" />
+    <usb-device vendor-id="13058" />
+    <!-- Filter for any USB Audio Class (Class 1) device -->
+    <usb-device class="1" />
+    <!-- Filter for Composite IAD devices (Class 239 = 0xEF) -->
+    <usb-device class="239" />
+</resources>
