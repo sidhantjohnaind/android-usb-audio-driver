@@ -1,7 +1,9 @@
 #include "uac_control.h"
+#include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
 #include <errno.h>
+#include <math.h>
 
 #if defined(__linux__) || defined(__ANDROID__)
   #include <sys/ioctl.h>
@@ -51,7 +53,8 @@ int uac_control_transfer(
 
     int ret = ioctl(fd, USBDEVFS_CONTROL, &ctrl);
     if (ret < 0) {
-        return -errno;
+        int err = errno;
+        return -err;
     }
     return ret;
 #else
@@ -86,9 +89,11 @@ int uac_reset_clock_to_rate(int fd, const uac_device_info_t *dev, uint32_t sampl
         }
     }
 
-    const uac_alt_setting_t *alt = (dev->num_alt_settings > 0) ? &dev->alt_settings[0] : NULL;
-    if (alt) {
-        return uac_set_sample_rate(fd, dev, alt, sample_rate);
+    /* Pick a playback alternate setting (must have Isochronous OUT endpoint) */
+    for (uint8_t i = 0; i < dev->num_alt_settings; ++i) {
+        if (dev->alt_settings[i].ep_out_addr != 0) {
+            return uac_set_sample_rate(fd, dev, &dev->alt_settings[i], sample_rate);
+        }
     }
     return -1;
 }
@@ -111,16 +116,18 @@ int uac_claim_interface(int fd, uint8_t interface_num) {
     dc.flags = USBDEVFS_DISCONNECT_CLAIM_EXCEPT_DRIVER;
     strncpy(dc.driver, "usbfs", sizeof(dc.driver) - 1);
     int dc_ret = ioctl(fd, USBDEVFS_DISCONNECT_CLAIM, &dc);
+    int dc_err = (dc_ret < 0) ? errno : 0;
     LOGI("uac_claim_interface: USBDEVFS_DISCONNECT_CLAIM iface %u ret=%d (errno=%d: %s)",
-         interface_num, dc_ret, errno, strerror(errno));
+         interface_num, dc_ret, dc_err, dc_err ? strerror(dc_err) : "OK");
 
     if (dc_ret < 0) {
         unsigned int iface = interface_num;
         int ret = ioctl(fd, USBDEVFS_CLAIMINTERFACE, &iface);
+        int err = (ret < 0) ? errno : 0;
         LOGI("uac_claim_interface: USBDEVFS_CLAIMINTERFACE fallback iface %u ret=%d (errno=%d: %s)",
-             interface_num, ret, errno, strerror(errno));
+             interface_num, ret, err, err ? strerror(err) : "OK");
         if (ret < 0) {
-            return -errno;
+            return -err;
         }
     }
     return 0;
@@ -136,9 +143,10 @@ int uac_release_interface(int fd, uint8_t interface_num) {
 #if HAS_USBFS_IOCTL
     unsigned int iface = interface_num;
     int ret = ioctl(fd, USBDEVFS_RELEASEINTERFACE, &iface);
-    LOGI("uac_release_interface: iface %u ret=%d (errno=%d: %s)", interface_num, ret, errno, strerror(errno));
+    int err = (ret < 0) ? errno : 0;
+    LOGI("uac_release_interface: iface %u ret=%d (errno=%d: %s)", interface_num, ret, err, err ? strerror(err) : "OK");
     if (ret < 0) {
-        return -errno;
+        return -err;
     }
     return 0;
 #else
@@ -157,14 +165,15 @@ int uac_connect_interface(int fd, uint8_t interface_num) {
     cmd.ioctl_code = USBDEVFS_CONNECT;
     cmd.data = NULL;
     int ret = ioctl(fd, USBDEVFS_IOCTL, &cmd);
+    int err = (ret < 0) ? errno : 0;
     LOGI("uac_connect_interface: USBDEVFS_IOCTL CONNECT iface %u ret=%d (errno=%d: %s)",
-         interface_num, ret, errno, strerror(errno));
+         interface_num, ret, err, err ? strerror(err) : "OK");
     if (ret < 0) {
-        if (errno == EBUSY) {
+        if (err == EBUSY) {
             LOGI("uac_connect_interface: iface %u driver already attached (EBUSY), OK", interface_num);
             return 0;
         }
-        return -errno;
+        return -err;
     }
     return 0;
 #else
@@ -173,20 +182,25 @@ int uac_connect_interface(int fd, uint8_t interface_num) {
 #endif
 }
 
-int uac_reset_device(int fd) {
+int uac_reset_device_for_dev(int fd, const uac_device_info_t *dev) {
     if (fd < 0) return -1;
 
 #if HAS_USBFS_IOCTL
-    /* On Android USB-C OTG ports, invoking USBDEVFS_RESET from unprivileged user-space
-     * invalidates the usbfs fd with ENODEV and can cause Samsung Type-C CC logic to drop VBUS.
-     * Instead, we safely re-connect both audio interfaces to snd-usb-audio. */
-    uac_connect_interface(fd, 1);
-    uac_connect_interface(fd, 0);
-    LOGI("uac_reset_device: safe reconnect of interfaces completed on fd=%d", fd);
-    return 0;
+    uint8_t as_if = dev ? dev->as_interface_num : 1;
+    uint8_t ac_if = dev ? dev->ac_interface_num : 0;
+    int r_as = uac_connect_interface(fd, as_if);
+    int r_ac = (ac_if != as_if) ? uac_connect_interface(fd, ac_if) : 0;
+    LOGI("uac_reset_device_for_dev: safe reconnect of as=%u (ret=%d), ac=%u (ret=%d) on fd=%d",
+         as_if, r_as, ac_if, r_ac, fd);
+    return (r_as == 0 || r_ac == 0) ? 0 : -1;
 #else
+    (void)dev;
     return 0;
 #endif
+}
+
+int uac_reset_device(int fd) {
+    return uac_reset_device_for_dev(fd, NULL);
 }
 
 int uac_clear_halt(int fd, uint8_t endpoint) {
@@ -196,9 +210,10 @@ int uac_clear_halt(int fd, uint8_t endpoint) {
 #if HAS_USBFS_IOCTL
     unsigned int ep = endpoint;
     int ret = ioctl(fd, USBDEVFS_CLEAR_HALT, &ep);
-    LOGI("uac_clear_halt: ep=0x%02x ret=%d (errno=%d: %s)", endpoint, ret, errno, strerror(errno));
+    int err = (ret < 0) ? errno : 0;
+    LOGI("uac_clear_halt: ep=0x%02x ret=%d (errno=%d: %s)", endpoint, ret, err, err ? strerror(err) : "OK");
     if (ret < 0) {
-        return -errno;
+        return -err;
     }
     return 0;
 #else
@@ -216,11 +231,12 @@ int uac_set_interface_alt(int fd, uint8_t interface_num, uint8_t alt_setting) {
     setif.altsetting = alt_setting;
 
     int ret = ioctl(fd, USBDEVFS_SETINTERFACE, &setif);
+    int err = (ret < 0) ? errno : 0;
     LOGI("uac_set_interface_alt: iface %u alt %u ret=%d (errno=%d: %s)",
-         interface_num, alt_setting, ret, errno, strerror(errno));
+         interface_num, alt_setting, ret, err, err ? strerror(err) : "OK");
     if (ret < 0) {
         uac_clear_halt(fd, 0);
-        return -errno;
+        return -err;
     }
     return 0;
 #else
@@ -280,8 +296,51 @@ static int uac2_get_clock_sample_rate(
     }
     uac_clear_halt(fd, 0);
 
-    LOGW("uac2_get_clock: GET_CUR failed (ret=%d, errno=%d: %s)", ret, errno, strerror(errno));
+    LOGW("uac2_get_clock: GET_CUR failed (ret=%d, err=%s)", ret, (ret < 0) ? strerror(-ret) : "short read");
     return -1;
+}
+
+static int uac2_get_clock_valid(
+    int fd,
+    uint8_t clock_id,
+    uint8_t as_if,
+    uint8_t ac_if) {
+
+    uint16_t wValue = (UAC2_CS_CONTROL_CLOCK_VALID << 8);
+    uint8_t valid = 0;
+
+    uint16_t wIndex = ((uint16_t)clock_id << 8) | ac_if;
+    int ret = uac_control_transfer(
+        fd,
+        USB_DIR_IN | USB_TYPE_CLASS | USB_RECIP_INTERFACE,
+        UAC2_CS_CUR,
+        wValue,
+        wIndex,
+        &valid,
+        1,
+        300
+    );
+    if (ret == 1) {
+        return valid ? 1 : 0;
+    }
+    uac_clear_halt(fd, 0);
+
+    wIndex = ((uint16_t)clock_id << 8) | as_if;
+    ret = uac_control_transfer(
+        fd,
+        USB_DIR_IN | USB_TYPE_CLASS | USB_RECIP_INTERFACE,
+        UAC2_CS_CUR,
+        wValue,
+        wIndex,
+        &valid,
+        1,
+        300
+    );
+    if (ret == 1) {
+        return valid ? 1 : 0;
+    }
+    uac_clear_halt(fd, 0);
+    return -1; /* Unsupported */
 }
 
 static int uac2_set_clock_sample_rate(
@@ -311,7 +370,7 @@ static int uac2_set_clock_sample_rate(
         sizeof(data),
         500
     );
-    if (ret >= 0) {
+    if (ret == (int)sizeof(data)) {
         LOGI("uac2_set_clock: success with RECIP_INTERFACE ac_if=%u (ret=%d)", ac_if, ret);
         return 0;
     }
@@ -329,14 +388,14 @@ static int uac2_set_clock_sample_rate(
         sizeof(data),
         500
     );
-    if (ret >= 0) {
+    if (ret == (int)sizeof(data)) {
         LOGI("uac2_set_clock: success with RECIP_INTERFACE as_if=%u (ret=%d)", as_if, ret);
         return 0;
     }
     uac_clear_halt(fd, 0);
 
-    LOGE("uac2_set_clock: SET_CUR failed (last ret=%d, errno=%d: %s)", ret, errno, strerror(errno));
-    return -1;
+    LOGE("uac2_set_clock: SET_CUR failed (last ret=%d, err=%s)", ret, (ret < 0) ? strerror(-ret) : "short write");
+    return (ret < 0) ? ret : -EIO;
 }
 
 int uac_set_sample_rate(
@@ -345,7 +404,7 @@ int uac_set_sample_rate(
     const uac_alt_setting_t *alt,
     uint32_t sample_rate) {
 
-    if (!dev || !alt || fd < 0) return -1;
+    if (!dev || !alt || fd < 0 || sample_rate == 0) return -1;
 
     if (dev->uac_version == UAC_VERSION_2) {
         /* UAC 2.0: Clock Source frequency control */
@@ -361,8 +420,8 @@ int uac_set_sample_rate(
              dev->vendor_id, clock_id, sample_rate, as_if, ac_if);
 
         if (clock_id == 0) {
-            LOGI("uac_set_sample_rate: no clock source defined, skipping UAC2 clock rate set");
-            return 0;
+            LOGE("uac_set_sample_rate: no clock source defined for UAC2 device");
+            return -1;
         }
 
         /* Query current rate first to see if it already matches target */
@@ -380,10 +439,37 @@ int uac_set_sample_rate(
         int ret = uac2_set_clock_sample_rate(fd, clock_id, as_if, ac_if, sample_rate);
         if (ret != 0) {
             uac_clear_halt(fd, 0);
-            LOGW("uac_set_sample_rate: clock setting unsupported or failed; cleared halt, proceeding with isochronous streaming");
-        } else {
-            LOGI("uac_set_sample_rate: clock set to %u Hz successfully", sample_rate);
+            LOGE("uac_set_sample_rate: UAC2 clock SET_CUR to %u Hz failed (ret=%d)", sample_rate, ret);
+            return ret;
         }
+
+        /* Verify CLOCK_VALID if supported by device */
+        int valid = uac2_get_clock_valid(fd, clock_id, as_if, ac_if);
+        if (valid == 0) {
+            for (int tries = 0; tries < 5 && valid == 0; ++tries) {
+                usleep(10000);
+                valid = uac2_get_clock_valid(fd, clock_id, as_if, ac_if);
+            }
+            if (valid == 0) {
+                LOGW("uac_set_sample_rate: UAC2 clock %u reported CLOCK_VALID=0 after setting %u Hz", clock_id, sample_rate);
+                return -EIO;
+            }
+        }
+
+        /* Read back current clock rate to verify lock */
+        uint32_t readback_rate = 0;
+        if (uac2_get_clock_sample_rate(fd, clock_id, as_if, ac_if, &readback_rate) == 0) {
+            if (readback_rate != sample_rate) {
+                usleep(10000);
+                if (uac2_get_clock_sample_rate(fd, clock_id, as_if, ac_if, &readback_rate) == 0 &&
+                    readback_rate != sample_rate) {
+                    LOGW("uac_set_sample_rate: clock readback mismatch (target=%u Hz, actual=%u Hz)", sample_rate, readback_rate);
+                    return -EIO;
+                }
+            }
+        }
+
+        LOGI("uac_set_sample_rate: clock set to %u Hz successfully", sample_rate);
         return 0;
     } else {
         /* UAC 1.0: Endpoint sampling frequency control */
@@ -424,26 +510,12 @@ int uac_get_cur_sample_rate(
 
     if (dev->uac_version == UAC_VERSION_2) {
         uint8_t clock_id = (alt->clock_source_id != 0) ? alt->clock_source_id : dev->primary_clock_id;
-        uint8_t data[4] = {0};
-        uint16_t wIndex = ((uint16_t)clock_id << 8) | dev->ac_interface_num;
-        uint16_t wValue = (UAC2_CS_CONTROL_SAM_FREQ << 8);
-
-        int ret = uac_control_transfer(
-            fd,
-            USB_DIR_IN | USB_TYPE_CLASS | USB_RECIP_INTERFACE,
-            UAC2_CS_CUR,
-            wValue,
-            wIndex,
-            data,
-            sizeof(data),
-            1000
-        );
-        if (ret >= 0) {
-            *out_rate = (uint32_t)(data[0] | ((uint32_t)data[1] << 8) |
-                                  ((uint32_t)data[2] << 16) | ((uint32_t)data[3] << 24));
-            return 0;
+        if (clock_id == 0 && dev->num_clock_sources > 0) {
+            clock_id = dev->clock_sources[0].clock_id;
         }
-        return ret;
+        if (clock_id == 0) return -1;
+        uint8_t as_if = alt->interface_num ? alt->interface_num : dev->as_interface_num;
+        return uac2_get_clock_sample_rate(fd, clock_id, as_if, dev->ac_interface_num, out_rate);
     } else {
         uint8_t data[3] = {0};
         uint16_t wIndex = alt->ep_out_addr;
@@ -459,11 +531,11 @@ int uac_get_cur_sample_rate(
             sizeof(data),
             1000
         );
-        if (ret >= 0) {
+        if (ret == (int)sizeof(data)) {
             *out_rate = (uint32_t)(data[0] | ((uint32_t)data[1] << 8) | ((uint32_t)data[2] << 16));
             return 0;
         }
-        return ret;
+        return (ret < 0) ? ret : -EIO;
     }
 }
 
@@ -521,12 +593,20 @@ int uac_get_hardware_volume_range(
     uint8_t ac_if = dev->ac_interface_num;
     uint8_t fu_id = dev->feature_unit_id;
 
-    if (dev->uac_version == UAC_VERSION_2) {
-        /* UAC 2.0: RANGE request (0x02). Try Ch 1, Ch 2, Ch 0 */
-        uint8_t range_buf[64] = {0};
-        uint8_t channels[3] = {0x01, 0x02, 0x00};
+    uint8_t channels[3] = {0};
+    int num_channels = 0;
+    if (dev->playback_fu.has_master_vol) channels[num_channels++] = 0x00;
+    if (dev->playback_fu.has_ch1_vol) channels[num_channels++] = 0x01;
+    if (dev->playback_fu.has_ch2_vol) channels[num_channels++] = 0x02;
+    if (num_channels == 0) {
+        return 0;
+    }
 
-        for (int i = 0; i < 3; ++i) {
+    if (dev->uac_version == UAC_VERSION_2) {
+        /* UAC 2.0: RANGE request (0x02). Only query advertised volume channels */
+        uint8_t range_buf[64] = {0};
+
+        for (int i = 0; i < num_channels; ++i) {
             uint16_t wValue = (uint16_t)((UAC2_FU_CONTROL_VOLUME << 8) | channels[i]);
             int ret = uac_feature_unit_transfer(
                 fd,
@@ -543,11 +623,20 @@ int uac_get_hardware_volume_range(
             if (ret >= 8) {
                 uint16_t num_subranges = (uint16_t)(range_buf[0] | (range_buf[1] << 8));
                 if (num_subranges >= 1) {
-                    *out_min_db = (int16_t)(range_buf[2] | (range_buf[3] << 8));
-                    *out_max_db = (int16_t)(range_buf[4] | (range_buf[5] << 8));
-                    *out_res_db = (int16_t)(range_buf[6] | (range_buf[7] << 8));
-                    LOGI("uac_get_hardware_volume_range: UAC2 parsed range: min=%d (%.2f dB), max=%d (%.2f dB), res=%d (%.2f dB)",
-                         *out_min_db, *out_min_db / 256.0f,
+                    int16_t rmin = (int16_t)(range_buf[2] | (range_buf[3] << 8));
+                    int16_t rmax = (int16_t)(range_buf[4] | (range_buf[5] << 8));
+                    int16_t rres = (int16_t)(range_buf[6] | (range_buf[7] << 8));
+                    if (rmin != (int16_t)0x8000 && rmin < rmax) {
+                        *out_min_db = rmin;
+                        *out_max_db = rmax;
+                        *out_res_db = (rres > 0) ? rres : 256;
+                    } else if (rmin == (int16_t)0x8000 && rmax > rmin) {
+                        *out_min_db = rmin;
+                        *out_max_db = rmax;
+                        *out_res_db = (rres > 0) ? rres : 256;
+                    }
+                    LOGI("uac_get_hardware_volume_range: UAC2 parsed range (ch=%u): min=%d (%.2f dB), max=%d (%.2f dB), res=%d (%.2f dB)",
+                         channels[i], *out_min_db, *out_min_db / 256.0f,
                          *out_max_db, *out_max_db / 256.0f,
                          *out_res_db, *out_res_db / 256.0f);
                     return 0;
@@ -559,25 +648,31 @@ int uac_get_hardware_volume_range(
         LOGI("uac_get_hardware_volume_range: UAC2 range query returned no subranges, using default -96dB to 0dB");
         return 0;
     } else {
-        /* UAC 1.0: Try Master channel 0 first, then Channel 1 */
+        /* UAC 1.0: Query advertised channels only */
         uint8_t buf[2] = {0};
-        uint8_t channels[2] = {0x00, 0x01};
-        for (int i = 0; i < 2; ++i) {
+        for (int i = 0; i < num_channels; ++i) {
             uint16_t wValue = (UAC1_FU_CONTROL_VOLUME << 8) | channels[i];
             int r_min = uac_feature_unit_transfer(fd, USB_DIR_IN, UAC1_GET_MIN, fu_id, as_if, ac_if, wValue, buf, 2, 500);
-            if (r_min >= 2) {
-                *out_min_db = (int16_t)(buf[0] | (buf[1] << 8));
+            if (r_min == 2) {
+                int16_t rmin = (int16_t)(buf[0] | (buf[1] << 8));
+                int16_t rmax = 0;
+                int16_t rres = 256;
                 int r_max = uac_feature_unit_transfer(fd, USB_DIR_IN, UAC1_GET_MAX, fu_id, as_if, ac_if, wValue, buf, 2, 500);
-                if (r_max >= 2) *out_max_db = (int16_t)(buf[0] | (buf[1] << 8));
+                if (r_max == 2) rmax = (int16_t)(buf[0] | (buf[1] << 8));
                 int r_res = uac_feature_unit_transfer(fd, USB_DIR_IN, UAC1_GET_RES, fu_id, as_if, ac_if, wValue, buf, 2, 500);
-                if (r_res >= 2) *out_res_db = (int16_t)(buf[0] | (buf[1] << 8));
+                if (r_res == 2) rres = (int16_t)(buf[0] | (buf[1] << 8));
+                if (rmin < rmax) {
+                    *out_min_db = rmin;
+                    *out_max_db = rmax;
+                    *out_res_db = (rres > 0) ? rres : 256;
+                }
                 LOGI("uac_get_hardware_volume_range: UAC1 range (ch=%u): min=%d, max=%d, res=%d",
                      channels[i], *out_min_db, *out_max_db, *out_res_db);
                 return 0;
             }
             uac_clear_halt(fd, 0);
         }
-        LOGI("uac_get_hardware_volume_range: UAC1 GET_MIN failed on ch0 and ch1, using default -96dB to 0dB");
+        LOGI("uac_get_hardware_volume_range: UAC1 GET_MIN failed, using default -96dB to 0dB");
         return 0;
     }
 }
@@ -597,8 +692,14 @@ int uac_get_hardware_volume(
     uint8_t req = (dev->uac_version == UAC_VERSION_2) ? UAC2_CS_CUR : UAC1_GET_CUR;
     uint8_t data[2] = {0};
 
-    uint8_t channels[3] = {0x01, 0x00, 0x02};
-    for (int i = 0; i < 3; ++i) {
+    uint8_t channels[3] = {0};
+    int num_channels = 0;
+    if (dev->playback_fu.has_master_vol) channels[num_channels++] = 0x00;
+    if (dev->playback_fu.has_ch1_vol) channels[num_channels++] = 0x01;
+    if (dev->playback_fu.has_ch2_vol) channels[num_channels++] = 0x02;
+    if (num_channels == 0) return -1;
+
+    for (int i = 0; i < num_channels; ++i) {
         uint16_t wValue = (uint16_t)((UAC2_FU_CONTROL_VOLUME << 8) | channels[i]);
         int ret = uac_feature_unit_transfer(
             fd,
@@ -612,7 +713,7 @@ int uac_get_hardware_volume(
             sizeof(data),
             500
         );
-        if (ret >= 2) {
+        if (ret == 2) {
             *out_cur_db = (int16_t)(data[0] | (data[1] << 8));
             return 0;
         } else if (ret < 0) {
@@ -647,16 +748,36 @@ static int set_hw_vol_raw(
     bool has_master = dev->playback_fu.has_master_vol;
     bool has_stereo = dev->playback_fu.has_ch1_vol && dev->playback_fu.has_ch2_vol;
 
+    /* Never write both Master AND Ch1/Ch2 (avoids doubled attenuation in dB) */
     if (has_master) {
         r0 = uac_feature_unit_transfer(fd, USB_DIR_OUT, req, fu_id, as_if, ac_if, wValue_ch0, data, sizeof(data), 500);
-    }
-
-    if (has_stereo || (!has_master && !has_stereo)) {
+        if (r0 < 0 && has_stereo) {
+            uac_clear_halt(fd, 0);
+            r1 = uac_feature_unit_transfer(fd, USB_DIR_OUT, req, fu_id, as_if, ac_if, wValue_ch1, data, sizeof(data), 500);
+            if (r1 >= 0) {
+                r2 = uac_feature_unit_transfer(fd, USB_DIR_OUT, req, fu_id, as_if, ac_if, wValue_ch2, data, sizeof(data), 500);
+            }
+        } else if (r0 < 0 && dev->playback_fu.has_ch1_vol) {
+            uac_clear_halt(fd, 0);
+            r1 = uac_feature_unit_transfer(fd, USB_DIR_OUT, req, fu_id, as_if, ac_if, wValue_ch1, data, sizeof(data), 500);
+        } else if (r0 < 0 && dev->playback_fu.has_ch2_vol) {
+            uac_clear_halt(fd, 0);
+            r2 = uac_feature_unit_transfer(fd, USB_DIR_OUT, req, fu_id, as_if, ac_if, wValue_ch2, data, sizeof(data), 500);
+        }
+    } else if (has_stereo) {
         r1 = uac_feature_unit_transfer(fd, USB_DIR_OUT, req, fu_id, as_if, ac_if, wValue_ch1, data, sizeof(data), 500);
         if (r1 >= 0) {
             r2 = uac_feature_unit_transfer(fd, USB_DIR_OUT, req, fu_id, as_if, ac_if, wValue_ch2, data, sizeof(data), 500);
-        } else if (!has_master) {
-            /* Fallback to Master channel */
+        }
+    } else if (dev->playback_fu.has_ch1_vol) {
+        r1 = uac_feature_unit_transfer(fd, USB_DIR_OUT, req, fu_id, as_if, ac_if, wValue_ch1, data, sizeof(data), 500);
+    } else if (dev->playback_fu.has_ch2_vol) {
+        r2 = uac_feature_unit_transfer(fd, USB_DIR_OUT, req, fu_id, as_if, ac_if, wValue_ch2, data, sizeof(data), 500);
+    } else {
+        r1 = uac_feature_unit_transfer(fd, USB_DIR_OUT, req, fu_id, as_if, ac_if, wValue_ch1, data, sizeof(data), 500);
+        if (r1 >= 0) {
+            r2 = uac_feature_unit_transfer(fd, USB_DIR_OUT, req, fu_id, as_if, ac_if, wValue_ch2, data, sizeof(data), 500);
+        } else {
             uac_clear_halt(fd, 0);
             r0 = uac_feature_unit_transfer(fd, USB_DIR_OUT, req, fu_id, as_if, ac_if, wValue_ch0, data, sizeof(data), 500);
         }
@@ -670,8 +791,14 @@ int uac_set_hardware_volume(
     const uac_device_info_t *dev,
     float volume_0_to_1) {
 
-    if (!dev || fd < 0 || !dev->has_volume_control || dev->feature_unit_id == 0) {
+    if (!dev || fd < 0) {
+        return -1;
+    }
+    if (!dev->has_volume_control || dev->feature_unit_id == 0) {
         return 0;
+    }
+    if (!isfinite(volume_0_to_1)) {
+        return -1;
     }
     if (volume_0_to_1 < 0.0f) volume_0_to_1 = 0.0f;
     if (volume_0_to_1 > 1.0f) volume_0_to_1 = 1.0f;
@@ -685,49 +812,81 @@ int uac_set_hardware_volume(
 
     uac_get_hardware_volume_range(fd, dev, &min_db, &max_db, &res_db);
 
+    /* Perform all range/ramp calculations in int32_t to prevent int16_t overflow */
+    int32_t max32 = max_db;
+    int32_t min32 = (min_db == (int16_t)0x8000) ? ((max32 > -24576) ? -24576 : (max32 - 24576)) : (int32_t)min_db;
+    int32_t res32 = (res_db > 0) ? (int32_t)res_db : 256;
+    if (min32 >= max32) {
+        min32 = -24576;
+        max32 = 0;
+        res32 = 256;
+    }
+    if (min32 < -32767) min32 = -32767;
+    if (max32 > 32767) max32 = 32767;
+
+    int32_t target32;
     int16_t target_db;
     if (volume_0_to_1 <= 0.001f) {
-        target_db = min_db;
+        target32 = min32;
+        target_db = (min_db == (int16_t)0x8000) ? (int16_t)0x8000 : (int16_t)min32;
     } else if (volume_0_to_1 >= 0.999f) {
-        target_db = max_db;
+        target32 = max32;
+        target_db = (int16_t)max32;
     } else {
-        target_db = (int16_t)(min_db + (int32_t)((max_db - min_db) * volume_0_to_1));
-        if (res_db > 0) {
-            int16_t steps = (int16_t)((target_db - min_db) / res_db);
-            target_db = (int16_t)(min_db + steps * res_db);
-        }
+        target32 = min32 + (int32_t)((double)(max32 - min32) * (double)volume_0_to_1);
+        int32_t steps = (target32 - min32) / res32;
+        target32 = min32 + steps * res32;
+        if (target32 < min32) target32 = min32;
+        if (target32 > max32) target32 = max32;
+        target_db = (int16_t)target32;
     }
 
     /* Check current volume to determine if smooth ramping is needed */
     int16_t cur_db = 0;
     int cur_ret = uac_get_hardware_volume(fd, dev, &cur_db);
+    int32_t cur32 = (cur_db == (int16_t)0x8000) ? min32 : (int32_t)cur_db;
+    if (cur32 < min32) cur32 = min32;
+    if (cur32 > max32) cur32 = max32;
 
-    int16_t step_size = (res_db > 0 && res_db <= 512) ? res_db : 256; /* 0.5 dB to 1.0 dB */
-    int16_t diff = target_db - cur_db;
-    if (diff < 0) diff = -diff;
+    int32_t diff = target32 - cur32;
+    int32_t abs_diff = (diff < 0) ? -diff : diff;
+    int32_t step_size = (res32 >= 256) ? res32 : 256; /* At least 1.0 dB/step */
 
     int ret = 0;
-    /* If current volume is known and difference > 1.5 dB, ramp smoothly to prevent DC step pop */
-    if (cur_ret == 0 && diff > (step_size * 3 / 2)) {
-        int direction = (target_db > cur_db) ? 1 : -1;
-        int16_t ramp_val = cur_db;
+    /* If current volume is known and difference > 1.5 dB, ramp smoothly in at most 24 steps */
+    if (cur_ret == 0 && abs_diff > (step_size * 3 / 2)) {
+        int32_t min_step_for_cap = (abs_diff + 23) / 24;
+        if (min_step_for_cap > step_size) {
+            step_size = min_step_for_cap;
+        }
+        if (res32 > 0 && (step_size % res32) != 0) {
+            step_size += res32 - (step_size % res32);
+        }
+
+        int32_t direction = (diff > 0) ? 1 : -1;
+        int32_t ramp_val = cur32;
         int ramp_steps = 0;
 
         LOGI("uac_set_hardware_volume: ramping HW volume from %.2f dB to %.2f dB (step=%.2f dB)",
-             cur_db / 256.0f, target_db / 256.0f, (direction * step_size) / 256.0f);
+             cur32 / 256.0f, target32 / 256.0f, (direction * step_size) / 256.0f);
 
-        while ((direction > 0 && ramp_val < target_db) || (direction < 0 && ramp_val > target_db)) {
-            ramp_val += (int16_t)(direction * step_size);
-            if ((direction > 0 && ramp_val > target_db) || (direction < 0 && ramp_val < target_db)) {
-                ramp_val = target_db;
+        while (ramp_steps < 23 && ((direction > 0 && ramp_val < target32) || (direction < 0 && ramp_val > target32))) {
+            ramp_val += direction * step_size;
+            if ((direction > 0 && ramp_val >= target32) || (direction < 0 && ramp_val <= target32)) {
+                break;
             }
-            ret = set_hw_vol_raw(fd, dev, ramp_val);
+            if (ramp_val < min32) ramp_val = min32;
+            if (ramp_val > max32) ramp_val = max32;
+            ret = set_hw_vol_raw(fd, dev, (int16_t)ramp_val);
             ramp_steps++;
-            if (ramp_val != target_db) {
-                usleep(250); /* 250 microsecond micro-step delay */
-            }
+            if (ret < 0) break;
+            usleep(250);
         }
-        LOGI("uac_set_hardware_volume: ramp completed in %d steps", ramp_steps);
+        if (ret >= 0) {
+            ret = set_hw_vol_raw(fd, dev, target_db);
+            ramp_steps++;
+        }
+        LOGI("uac_set_hardware_volume: ramp completed in %d steps (ret=%d)", ramp_steps, ret);
     } else {
         ret = set_hw_vol_raw(fd, dev, target_db);
     }
@@ -747,7 +906,10 @@ int uac_set_hardware_mute(
     const uac_device_info_t *dev,
     bool mute) {
 
-    if (!dev || fd < 0 || dev->feature_unit_id == 0) {
+    if (!dev || fd < 0) {
+        return -1;
+    }
+    if (dev->feature_unit_id == 0 || !dev->has_mute_control) {
         return 0;
     }
 
@@ -764,14 +926,28 @@ int uac_set_hardware_mute(
     uint16_t wValue_ch1 = (UAC1_FU_CONTROL_MUTE << 8) | 0x01; /* Left */
     uint16_t wValue_ch2 = (UAC1_FU_CONTROL_MUTE << 8) | 0x02; /* Right */
 
-    /* Try Master mute first (most standard) */
-    int r0 = uac_feature_unit_transfer(fd, USB_DIR_OUT, req, fu_id, as_if, ac_if, wValue_ch0, data, sizeof(data), 500);
+    int r0 = -1;
     int r1 = -1;
     int r2 = -1;
-    if (r0 < 0) {
-        uac_clear_halt(fd, 0);
-        r1 = uac_feature_unit_transfer(fd, USB_DIR_OUT, req, fu_id, as_if, ac_if, wValue_ch1, data, sizeof(data), 500);
-        r2 = uac_feature_unit_transfer(fd, USB_DIR_OUT, req, fu_id, as_if, ac_if, wValue_ch2, data, sizeof(data), 500);
+
+    if (dev->playback_fu.has_master_mute) {
+        r0 = uac_feature_unit_transfer(fd, USB_DIR_OUT, req, fu_id, as_if, ac_if, wValue_ch0, data, sizeof(data), 500);
+        if (r0 < 0 && (dev->playback_fu.has_ch1_mute || dev->playback_fu.has_ch2_mute)) {
+            uac_clear_halt(fd, 0);
+            if (dev->playback_fu.has_ch1_mute) {
+                r1 = uac_feature_unit_transfer(fd, USB_DIR_OUT, req, fu_id, as_if, ac_if, wValue_ch1, data, sizeof(data), 500);
+            }
+            if (dev->playback_fu.has_ch2_mute) {
+                r2 = uac_feature_unit_transfer(fd, USB_DIR_OUT, req, fu_id, as_if, ac_if, wValue_ch2, data, sizeof(data), 500);
+            }
+        }
+    } else {
+        if (dev->playback_fu.has_ch1_mute) {
+            r1 = uac_feature_unit_transfer(fd, USB_DIR_OUT, req, fu_id, as_if, ac_if, wValue_ch1, data, sizeof(data), 500);
+        }
+        if (dev->playback_fu.has_ch2_mute) {
+            r2 = uac_feature_unit_transfer(fd, USB_DIR_OUT, req, fu_id, as_if, ac_if, wValue_ch2, data, sizeof(data), 500);
+        }
     }
 
     LOGI("uac_set_hardware_mute: fu=%u mute=%d -> ch0=%d, ch1=%d, ch2=%d",
@@ -804,7 +980,9 @@ int uac2_query_sample_rate_ranges(
         return -1;
     }
 
-    uint8_t range_buf[256] = {0};
+    uint8_t stack_buf[1024] = {0};
+    uint8_t *range_buf = stack_buf;
+    uint8_t *heap_buf = NULL;
     uint8_t as_if = dev->as_interface_num ? dev->as_interface_num : 1;
     uint8_t ac_if = dev->ac_interface_num;
     uint16_t wValue = (UAC2_CS_CONTROL_SAM_FREQ << 8);
@@ -817,8 +995,8 @@ int uac2_query_sample_rate_ranges(
         UAC2_CS_RANGE,
         wValue,
         wIndex,
-        range_buf,
-        sizeof(range_buf),
+        stack_buf,
+        sizeof(stack_buf),
         500
     );
 
@@ -832,8 +1010,8 @@ int uac2_query_sample_rate_ranges(
             UAC2_CS_RANGE,
             wValue,
             wIndex,
-            range_buf,
-            sizeof(range_buf),
+            stack_buf,
+            sizeof(stack_buf),
             500
         );
     }
@@ -845,21 +1023,57 @@ int uac2_query_sample_rate_ranges(
     }
 
     uint16_t num_subranges = (uint16_t)(range_buf[0] | ((uint16_t)range_buf[1] << 8));
+    if (num_subranges > 0) {
+        size_t needed = (size_t)2 + (size_t)num_subranges * 12;
+        if (needed > sizeof(stack_buf) && needed <= 4096) {
+            heap_buf = (uint8_t*)calloc(1, needed);
+            if (heap_buf) {
+                int ret2 = uac_control_transfer(
+                    fd,
+                    USB_DIR_IN | USB_TYPE_CLASS | USB_RECIP_INTERFACE,
+                    UAC2_CS_RANGE,
+                    wValue,
+                    wIndex,
+                    heap_buf,
+                    (uint16_t)needed,
+                    500
+                );
+                if (ret2 >= ret) {
+                    range_buf = heap_buf;
+                    ret = ret2;
+                    num_subranges = (uint16_t)(range_buf[0] | ((uint16_t)range_buf[1] << 8));
+                }
+            }
+        }
+    }
+
     LOGI("uac2_query_sample_rate_ranges: Clock ID %u returned %u subranges (bytes=%d)", clock_id, num_subranges, ret);
-    if (num_subranges == 0 || (size_t)(2 + num_subranges * 12) > (size_t)ret) {
+    if (num_subranges == 0) {
+        free(heap_buf);
+        return -1;
+    }
+    if ((size_t)2 + (size_t)num_subranges * 12 > (size_t)ret) {
         if (ret >= 14) {
             num_subranges = (uint16_t)((ret - 2) / 12);
         } else {
+            free(heap_buf);
             return -1;
         }
     }
+
+    static const uint32_t std_rates[] = {
+        8000, 11025, 16000, 22050, 24000, 32000,
+        44100, 48000, 88200, 96000, 176400, 192000,
+        352800, 384000, 705600, 768000
+    };
+    const size_t num_std_rates = sizeof(std_rates) / sizeof(std_rates[0]);
 
     uint8_t count = 0;
     uint32_t overall_min = 0xFFFFFFFF;
     uint32_t overall_max = 0;
 
     for (uint16_t i = 0; i < num_subranges && count < max_rates; ++i) {
-        size_t off = 2 + i * 12;
+        size_t off = 2 + (size_t)i * 12;
         if (off + 12 > (size_t)ret) break;
         uint32_t dMin = (uint32_t)(range_buf[off]     | ((uint32_t)range_buf[off+1] << 8) |
                                   ((uint32_t)range_buf[off+2] << 16) | ((uint32_t)range_buf[off+3] << 24));
@@ -869,12 +1083,13 @@ int uac2_query_sample_rate_ranges(
                                   ((uint32_t)range_buf[off+10] << 16) | ((uint32_t)range_buf[off+11] << 24));
 
         LOGI("  subrange[%u]: min=%u, max=%u, res=%u", i, dMin, dMax, dRes);
+        if (dMin > dMax) continue;
 
         if (dMin < overall_min) overall_min = dMin;
         if (dMax > overall_max) overall_max = dMax;
 
         if (dMin == dMax || dRes == 0) {
-            if (dMin >= 32000 && dMin <= 1536000) {
+            if (dMin >= 8000 && dMin <= 1536000) {
                 bool exists = false;
                 for (uint8_t k = 0; k < count; ++k) {
                     if (out_rates[k] == dMin) { exists = true; break; }
@@ -886,14 +1101,31 @@ int uac2_query_sample_rate_ranges(
         } else if (dMin < dMax && dRes == 1) {
             *out_is_continuous = true;
         } else if (dMin < dMax && dRes > 1) {
-            for (uint64_t r = dMin; r <= dMax && count < max_rates; r += dRes) {
-                uint32_t rate = (uint32_t)r;
-                bool exists = false;
-                for (uint8_t k = 0; k < count; ++k) {
-                    if (out_rates[k] == rate) { exists = true; break; }
+            /* Intersect stepped range with standard audio sample rates first */
+            uint8_t matched_std = 0;
+            for (size_t r = 0; r < num_std_rates && count < max_rates; ++r) {
+                uint32_t sr = std_rates[r];
+                if (sr >= dMin && sr <= dMax && ((sr - dMin) % dRes) == 0) {
+                    bool exists = false;
+                    for (uint8_t k = 0; k < count; ++k) {
+                        if (out_rates[k] == sr) { exists = true; break; }
+                    }
+                    if (!exists) {
+                        out_rates[count++] = sr;
+                        matched_std++;
+                    }
                 }
-                if (!exists && count < max_rates) {
-                    out_rates[count++] = rate;
+            }
+            if (matched_std == 0) {
+                for (uint64_t r = dMin; r <= dMax && count < max_rates; r += dRes) {
+                    uint32_t rate = (uint32_t)r;
+                    bool exists = false;
+                    for (uint8_t k = 0; k < count; ++k) {
+                        if (out_rates[k] == rate) { exists = true; break; }
+                    }
+                    if (!exists && count < max_rates) {
+                        out_rates[count++] = rate;
+                    }
                 }
             }
         }
@@ -905,10 +1137,7 @@ int uac2_query_sample_rate_ranges(
     }
 
     if (*out_is_continuous) {
-        static const uint32_t std_rates[] = {
-            44100, 48000, 88200, 96000, 176400, 192000, 352800, 384000, 705600, 768000
-        };
-        for (size_t r = 0; r < sizeof(std_rates)/sizeof(std_rates[0]) && count < max_rates; ++r) {
+        for (size_t r = 0; r < num_std_rates && count < max_rates; ++r) {
             if (std_rates[r] >= *out_min_rate && std_rates[r] <= *out_max_rate) {
                 bool exists = false;
                 for (uint8_t k = 0; k < count; ++k) {
@@ -921,6 +1150,7 @@ int uac2_query_sample_rate_ranges(
         }
     }
 
+    free(heap_buf);
     *out_num_rates = count;
     LOGI("uac2_query_sample_rate_ranges: total discovered rates: %u (continuous=%d, min=%u, max=%u)",
          count, *out_is_continuous, *out_min_rate, *out_max_rate);

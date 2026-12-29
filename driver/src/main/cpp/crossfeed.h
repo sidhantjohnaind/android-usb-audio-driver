@@ -13,7 +13,7 @@ typedef struct {
     double a0_d, a1_d; /* Direct channel numerator coefficients */
     double a0_x, a1_x; /* Cross channel numerator coefficients */
     double b1;         /* Common denominator pole */
-    
+
     /* State memory for Left */
     double prev_in_l;
     double prev_yd_l;
@@ -26,6 +26,7 @@ typedef struct {
 
     uint32_t sample_rate;
     bool enabled;
+    bool initialized;
 } crossfeed_filter_t;
 
 /**

@@ -9,6 +9,10 @@
 extern "C" {
 #endif
 
+#define RESAMPLER_PHASES    64
+#define RESAMPLER_TAPS      32
+#define RESAMPLER_HALF_TAPS (RESAMPLER_TAPS / 2)
+
 typedef struct {
     uint32_t in_rate;
     uint32_t out_rate;
@@ -19,16 +23,20 @@ typedef struct {
     uint64_t phase_step;  /* ((uint64_t)in_rate << 32) / out_rate */
     uint64_t phase_accum; /* sub-sample position */
 
-    /* Frame history for smooth boundary interpolation (supports up to 8 channels) */
-    int32_t  last_frame[8];
-    bool     has_history;
+    /* Per-instance polyphase windowed-sinc table (anti-aliasing cutoff adapts to rate ratio) */
+    float    sinc_table[RESAMPLER_PHASES + 1][RESAMPLER_TAPS];
+
+    /* Circular overlap history buffer holding the most recent RESAMPLER_TAPS input frames */
+    int32_t  history[RESAMPLER_TAPS][8];
+    size_t   hist_pos;
 } resampler_t;
 
 int resampler_init(resampler_t *r, uint32_t in_rate, uint32_t out_rate, uint8_t channels, uint8_t subslot_size);
 void resampler_reset(resampler_t *r);
 
 /**
- * Resamples input frames to output frames with 64-bit precision linear interpolation.
+ * Resamples input frames to output frames with polyphase windowed-sinc filtering
+ * and anti-aliasing low-pass when downsampling.
  * @param r Resampler state.
  * @param in_buf Input packed PCM buffer.
  * @param in_frames Total frames available in in_buf.

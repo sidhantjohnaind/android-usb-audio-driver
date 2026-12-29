@@ -32,6 +32,11 @@ int uac_connect_interface(int fd, uint8_t interface_num);
 int uac_reset_device(int fd);
 
 /**
+ * Reconnects the parsed AudioStreaming and AudioControl interfaces to snd-usb-audio.
+ */
+int uac_reset_device_for_dev(int fd, const uac_device_info_t *dev);
+
+/**
  * Clears halt condition on a USB endpoint (USBDEVFS_CLEAR_HALT).
  * Use on endpoint 0x00 to clear stale xHCI control pipe state.
  */

@@ -11,12 +11,15 @@ extern "C" {
 #define MAX_ALT_SETTINGS        16
 #define MAX_SAMPLE_RATES        32
 #define MAX_CLOCK_SOURCES       8
+#define MAX_CLOCK_SELECTORS     4
+#define MAX_ROUTING_UNITS       8
+#define MAX_UNIT_INPUT_PINS     8
 
 typedef struct {
     uint8_t  alt_setting_idx;
     uint8_t  interface_num;
     uint8_t  format_tag;          /* UAC_FORMAT_TYPE_I */
-    uint16_t pcm_format;          /* bitmask or format code */
+    uint32_t pcm_format;          /* bitmask (UAC2) or format code (UAC1) */
     uint8_t  num_channels;
     uint8_t  subslot_size;        /* 2, 3, or 4 bytes */
     uint8_t  bit_resolution;      /* 16, 24, or 32 bits */
@@ -31,6 +34,7 @@ typedef struct {
     uint32_t sample_rates[MAX_SAMPLE_RATES];
     uint8_t  num_sample_rates;
     bool     is_continuous;
+    bool     rates_are_fallback;  /* True when sample_rates[] contains fabricated defaults pending UAC2_CS_RANGE */
     uint32_t min_rate;
     uint32_t max_rate;
 
@@ -51,6 +55,18 @@ typedef struct {
     uint8_t clock_type;          /* internal fixed (0x01), internal variable (0x02), etc. */
     uint8_t clock_controls;      /* programmable sample rate freq control */
 } uac_clock_source_t;
+
+typedef struct {
+    uint8_t selector_id;
+    uint8_t num_pins;
+    uint8_t source_ids[MAX_UNIT_INPUT_PINS];
+} uac_clock_selector_t;
+
+typedef struct {
+    uint8_t unit_id;
+    uint8_t num_inputs;
+    uint8_t source_ids[MAX_UNIT_INPUT_PINS];
+} uac_routing_unit_t;
 
 #define MAX_FEATURE_UNITS       8
 #define MAX_TERMINALS           8
@@ -91,10 +107,16 @@ typedef struct {
     uint8_t  ac_interface_num;   /* Audio Control Interface ID */
     uint8_t  as_interface_num;   /* Audio Streaming Interface ID */
 
-    /* Clock Sources (UAC2) */
-    uac_clock_source_t clock_sources[MAX_CLOCK_SOURCES];
-    uint8_t  num_clock_sources;
-    uint8_t  primary_clock_id;
+    /* Clock Sources & Selectors (UAC2) */
+    uac_clock_source_t    clock_sources[MAX_CLOCK_SOURCES];
+    uint8_t               num_clock_sources;
+    uac_clock_selector_t  clock_selectors[MAX_CLOCK_SELECTORS];
+    uint8_t               num_clock_selectors;
+    uint8_t               primary_clock_id;
+
+    /* Mixer / Selector Routing Units */
+    uac_routing_unit_t    routing_units[MAX_ROUTING_UNITS];
+    uint8_t               num_routing_units;
 
     /* Terminals */
     uac_input_terminal_t  input_terminals[MAX_TERMINALS];

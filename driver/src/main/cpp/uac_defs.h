@@ -152,15 +152,16 @@ extern "C" {
 #define UAC1_FORMAT_TYPE_I_ALAW         0x0004
 #define UAC1_FORMAT_TYPE_I_MULAW        0x0005
 
-#define UAC2_FORMAT_TYPE_I_PCM          (1 << 0)
-#define UAC2_FORMAT_TYPE_I_PCM8         (1 << 1)
-#define UAC2_FORMAT_TYPE_I_IEEE_FLOAT   (1 << 2)
+#define UAC2_FORMAT_TYPE_I_PCM          (1U << 0)
+#define UAC2_FORMAT_TYPE_I_PCM8         (1U << 1)
+#define UAC2_FORMAT_TYPE_I_IEEE_FLOAT   (1U << 2)
+#define UAC2_FORMAT_TYPE_I_RAW_DSD      (1U << 31)
 
 /* Terminal Types */
 #define UAC_TERMINAL_USB_STREAMING      0x0101
 #define UAC_OUTPUT_TERMINAL_SPEAKER     0x0301
 #define UAC_OUTPUT_TERMINAL_HEADPHONES  0x0302
-#define UAC_OUTPUT_TERMINAL_LINE_OUT    0x0307
+#define UAC_OUTPUT_TERMINAL_LINE_OUT    0x0603
 
 /* ========================================================================= */
 /* Linux USBFS Definitions (Standard Kernel /dev/bus/usb ioctls)             */
@@ -170,9 +171,7 @@ extern "C" {
   #include <linux/usbdevice_fs.h>
   #include <sys/ioctl.h>
 #else
-  /* Emulation / fallback types for host compiling and testing on Windows */
-  #pragma pack(push, 1)
-
+  /* Emulation / fallback types for non-Linux host compiling and testing (natural alignment) */
   struct usbdevfs_ctrltransfer {
       uint8_t  bRequestType;
       uint8_t  bRequest;
@@ -224,8 +223,6 @@ extern "C" {
       unsigned int flags;
       char driver[256];
   };
-
-  #pragma pack(pop)
 
   #define USBDEVFS_URB_TYPE_ISO         0
   #define USBDEVFS_URB_TYPE_INTERRUPT   1

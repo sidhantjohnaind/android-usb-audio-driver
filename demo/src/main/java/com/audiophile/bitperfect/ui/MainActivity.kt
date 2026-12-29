@@ -6,14 +6,16 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.ServiceConnection
+import android.content.pm.ApplicationInfo
 import android.content.res.ColorStateList
-import android.hardware.usb.UsbDevice
-import android.hardware.usb.UsbManager
 import android.hardware.usb.UsbConstants
+import android.hardware.usb.UsbDevice
+import android.hardware.usb.UsbInterface
+import android.hardware.usb.UsbManager
 import android.net.Uri
-import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
+import android.util.Log
 import android.view.KeyEvent
 import android.view.View
 import android.widget.SeekBar
@@ -22,24 +24,28 @@ import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
 import com.audiophile.bitperfect.demo.R
 import com.audiophile.bitperfect.player.BitPerfectPlayer
 import com.audiophile.bitperfect.player.BitPerfectService
 import com.audiophile.bitperfect.player.CallAudioHandler
 import com.audiophile.bitperfect.player.CallAudioListener
+import com.audiophile.bitperfect.player.FlacMetadata
 import com.audiophile.bitperfect.player.PlayerStatus
 import com.audiophile.bitperfect.usb.UsbAudioDriver
 import com.audiophile.bitperfect.usb.UsbDacDevice
 import com.audiophile.bitperfect.usb.UsbDacListener
 import com.audiophile.bitperfect.usb.UsbDeviceReceiver
-import android.util.Log
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.switchmaterial.SwitchMaterial
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.io.File
 import java.util.Locale
 
 class MainActivity : AppCompatActivity(), UsbDacListener, CallAudioListener {
@@ -48,8 +54,35 @@ class MainActivity : AppCompatActivity(), UsbDacListener, CallAudioListener {
     private lateinit var player: BitPerfectPlayer
     private lateinit var usbReceiver: UsbDeviceReceiver
     private lateinit var callAudioHandler: CallAudioHandler
+    private val usbTransitionMutex = Mutex()
+    private var lastAttachedDac: UsbDacDevice? = null
+    @Volatile
     private var wasPlayingBeforeCall: Boolean = false
+    @Volatile
     private var wasPlayingBeforeMedia: Boolean = false
+    private var isSimReceiverRegistered: Boolean = false
+    private var isUserDraggingSeekBar: Boolean = false
+
+    private fun safeUsbName(dev: UsbDevice): String {
+        return try {
+            dev.productName ?: "USB Device"
+        } catch (_: SecurityException) {
+            "USB Device"
+        }
+    }
+
+    private fun safeUsbMfg(dev: UsbDevice): String {
+        return try {
+            dev.manufacturerName ?: "Unknown"
+        } catch (_: SecurityException) {
+            "Unknown"
+        }
+    }
+
+    private fun isDsdMetadata(meta: FlacMetadata): Boolean {
+        return meta.format.contains("DSD", ignoreCase = true) ||
+            DSD_ARTIST_REGEX.containsMatchIn(meta.artist.trim())
+    }
 
     private val callSimReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -57,41 +90,30 @@ class MainActivity : AppCompatActivity(), UsbDacListener, CallAudioListener {
                 "com.audiophile.bitperfect.SIMULATE_CALL" -> {
                     val isEnded = intent.getBooleanExtra("ended", false)
                     val isRinging = intent.getBooleanExtra("ringing", true)
-                    if (isEnded) {
-                        onCallEnded()
-                    } else {
-                        onCallDetected(isRinging)
-                    }
+                    if (isEnded) onCallEnded() else onCallDetected(isRinging)
                 }
                 "com.audiophile.bitperfect.SIMULATE_MEDIA" -> {
                     val isEnded = intent.getBooleanExtra("ended", false)
                     val source = intent.getStringExtra("source") ?: "YouTube / Spotify"
-                    if (isEnded) {
-                        onExternalMediaEnded()
-                    } else {
-                        onExternalMediaDetected(source)
-                    }
+                    if (isEnded) onExternalMediaEnded() else onExternalMediaDetected(source)
                 }
                 "com.audiophile.bitperfect.SIMULATE_PAUSE" -> {
-                    // Simulates onPause (user leaving the app) for ADB testing
                     callAudioHandler.clearPiidSuppression()
                     Log.i("BitPerfectDriver", "SIMULATE_PAUSE: piid+global suppression cleared")
                 }
-                "com.audiophile.bitperfect.ACTION_PLAY" -> {
-                    btnPlayPause.performClick()
-                }
+                "com.audiophile.bitperfect.ACTION_PLAY" -> btnPlayPause.performClick()
                 "com.audiophile.bitperfect.ACTION_PAUSE" -> {
                     if (player.playbackState.value.status == PlayerStatus.PLAYING) {
                         callAudioHandler.abandonAudioFocus()
-                        releaseUsbToAndroid(isManual = false)
+                        if (player.isExclusiveMode) {
+                            releaseUsbToAndroid(isManual = false)
+                        } else {
+                            player.pause()
+                        }
                     }
                 }
-                "com.audiophile.bitperfect.ACTION_STOP" -> {
-                    btnStop.performClick()
-                }
-                "com.audiophile.bitperfect.ACTION_RELEASE" -> {
-                    releaseUsbToAndroid(isManual = true)
-                }
+                "com.audiophile.bitperfect.ACTION_STOP" -> btnStop.performClick()
+                "com.audiophile.bitperfect.ACTION_RELEASE" -> releaseUsbToAndroid(isManual = true)
                 "com.audiophile.bitperfect.ACTION_CLAIM" -> {
                     if (usbReceiver.isReleasedToAndroid) {
                         toggleUsbExclusiveMode()
@@ -104,16 +126,17 @@ class MainActivity : AppCompatActivity(), UsbDacListener, CallAudioListener {
                         Log.i("BitPerfectDriver", "DUMP_USB: devList size=${devList.size}")
                         for ((name, dev) in devList) {
                             val hasPerm = usbMgr.hasPermission(dev)
-                            Log.i("BitPerfectDriver", "  DUMP_USB dev: name=$name vid=0x${Integer.toHexString(dev.vendorId)} pid=0x${Integer.toHexString(dev.productId)} class=0x${Integer.toHexString(dev.deviceClass)} sub=0x${Integer.toHexString(dev.deviceSubclass)} ifCount=${dev.interfaceCount} hasPerm=$hasPerm prod=${dev.productName} mfg=${dev.manufacturerName}")
+                            Log.i(
+                                "BitPerfectDriver",
+                                "  DUMP_USB dev: name=$name vid=0x${Integer.toHexString(dev.vendorId)} pid=0x${Integer.toHexString(dev.productId)} class=0x${Integer.toHexString(dev.deviceClass)} sub=0x${Integer.toHexString(dev.deviceSubclass)} ifCount=${dev.interfaceCount} hasPerm=$hasPerm prod=${safeUsbName(dev)} mfg=${safeUsbMfg(dev)}"
+                            )
                             for (i in 0 until dev.interfaceCount) {
                                 val iface = dev.getInterface(i)
                                 Log.i("BitPerfectDriver", "     iface[$i]: id=${iface.id} alt=${iface.alternateSetting} cls=0x${Integer.toHexString(iface.interfaceClass)} sub=0x${Integer.toHexString(iface.interfaceSubclass)} epCount=${iface.endpointCount}")
                             }
                             if (!hasPerm) {
                                 Log.i("BitPerfectDriver", "  DUMP_USB: requesting permission for dev $name")
-                                withContext(Dispatchers.Main) {
-                                    usbReceiver.scanForConnectedAudioDevices()
-                                }
+                                usbReceiver.scanForConnectedAudioDevices()
                             }
                         }
                     }
@@ -132,33 +155,51 @@ class MainActivity : AppCompatActivity(), UsbDacListener, CallAudioListener {
                             }
                             return@launch
                         }
-                        Log.i("BitPerfectDriver", "TEST_JAVA: testing dev ${dev.deviceName} (${dev.productName}), ifCount=${dev.interfaceCount}")
+                        Log.i("BitPerfectDriver", "TEST_JAVA: testing dev ${dev.deviceName} (${safeUsbName(dev)}), ifCount=${dev.interfaceCount}")
                         for (i in 0 until dev.interfaceCount) {
                             val ifc = dev.getInterface(i)
                             Log.i("BitPerfectDriver", "   iface[$i]: id=${ifc.id}, alt=${ifc.alternateSetting}, cls=${ifc.interfaceClass}, sub=${ifc.interfaceSubclass}, eps=${ifc.endpointCount}")
                         }
-                        val conn = dac?.connection ?: usbMgr.openDevice(dev)
+                        val existingConn = dac?.connection
+                        val openedHere = existingConn == null
+                        val conn = existingConn ?: usbMgr.openDevice(dev)
                         if (conn == null) {
                             Log.e("BitPerfectDriver", "TEST_JAVA: openDevice returned null (hasPermission=${usbMgr.hasPermission(dev)})")
                             return@launch
                         }
-                        val testBuf = ByteArray(64)
-                        val t0 = System.currentTimeMillis()
-                        val rDevDesc = conn.controlTransfer(0x80, 0x06, 0x0100, 0, testBuf, 18, 500)
-                        val dtDevDesc = System.currentTimeMillis() - t0
-                        Log.i("BitPerfectDriver", "TEST_STEP 1 (GET_DEVICE_DESC): ret=$rDevDesc in ${dtDevDesc}ms")
+                        val claimedIfaces = ArrayList<UsbInterface>()
+                        try {
+                            val testBuf = ByteArray(64)
+                            val t0 = System.currentTimeMillis()
+                            val rDevDesc = conn.controlTransfer(0x80, 0x06, 0x0100, 0, testBuf, 18, 500)
+                            val dtDevDesc = System.currentTimeMillis() - t0
+                            Log.i("BitPerfectDriver", "TEST_STEP 1 (GET_DEVICE_DESC): ret=$rDevDesc in ${dtDevDesc}ms")
 
-                        // Test each audio streaming interface
-                        for (i in 0 until dev.interfaceCount) {
-                            val ifc = dev.getInterface(i)
-                            if (ifc.interfaceClass == UsbConstants.USB_CLASS_AUDIO && ifc.interfaceSubclass == 2) {
-                                val tClaim = System.currentTimeMillis()
-                                val claimed = conn.claimInterface(ifc, true)
-                                Log.i("BitPerfectDriver", "TEST_STEP (CLAIM iface id=${ifc.id} alt=${ifc.alternateSetting}): claimed=$claimed in ${System.currentTimeMillis() - tClaim}ms")
+                            for (i in 0 until dev.interfaceCount) {
+                                val ifc = dev.getInterface(i)
+                                if (ifc.interfaceClass == UsbConstants.USB_CLASS_AUDIO && ifc.interfaceSubclass == 2) {
+                                    val tClaim = System.currentTimeMillis()
+                                    val claimed = conn.claimInterface(ifc, true)
+                                    if (claimed) claimedIfaces.add(ifc)
+                                    Log.i("BitPerfectDriver", "TEST_STEP (CLAIM iface id=${ifc.id} alt=${ifc.alternateSetting}): claimed=$claimed in ${System.currentTimeMillis() - tClaim}ms")
 
-                                val tSet = System.currentTimeMillis()
-                                val setRet = conn.setInterface(ifc)
-                                Log.i("BitPerfectDriver", "TEST_STEP (SET_INTERFACE iface id=${ifc.id} alt=${ifc.alternateSetting}): ret=$setRet in ${System.currentTimeMillis() - tSet}ms")
+                                    val tSet = System.currentTimeMillis()
+                                    val setRet = conn.setInterface(ifc)
+                                    Log.i("BitPerfectDriver", "TEST_STEP (SET_INTERFACE iface id=${ifc.id} alt=${ifc.alternateSetting}): ret=$setRet in ${System.currentTimeMillis() - tSet}ms")
+                                }
+                            }
+                        } finally {
+                            for (ifc in claimedIfaces) {
+                                try {
+                                    conn.releaseInterface(ifc)
+                                } catch (_: Exception) {
+                                }
+                            }
+                            if (openedHere) {
+                                try {
+                                    conn.close()
+                                } catch (_: Exception) {
+                                }
                             }
                         }
                     }
@@ -166,13 +207,12 @@ class MainActivity : AppCompatActivity(), UsbDacListener, CallAudioListener {
                 "com.audiophile.bitperfect.RESET_USB" -> {
                     lifecycleScope.launch(Dispatchers.IO) {
                         val dac = usbReceiver.getConnectedDac()
-                        if (dac != null) {
-                            val ret = UsbAudioDriver.resetDeviceFd(dac.fileDescriptor)
+                        val fd = dac?.activeFileDescriptor ?: -1
+                        if (fd >= 0) {
+                            val ret = UsbAudioDriver.resetDeviceFd(fd)
                             Log.i("BitPerfectDriver", "RESET_USB: resetDeviceFd returned $ret")
                         }
-                        withContext(Dispatchers.Main) {
-                            usbReceiver.scanForConnectedAudioDevices()
-                        }
+                        usbReceiver.scanForConnectedAudioDevices()
                     }
                 }
             }
@@ -234,10 +274,13 @@ class MainActivity : AppCompatActivity(), UsbDacListener, CallAudioListener {
     private var isHardwareVolumeMode: Boolean = false
     private var currentHwVolumeStep: Int = 100
     private var currentSwVolumePercent: Int = 100
+    @Volatile
     private var currentFlacUriString: String? = null
+    @Volatile
     private var currentFlacPath: String? = null
 
     companion object {
+        private val DSD_ARTIST_REGEX = Regex("""^DSD(64|128|256|512)\b""", RegexOption.IGNORE_CASE)
         private const val PREFS_NAME = "bitperfect_player_prefs"
         private const val KEY_LAST_FLAC_URI = "last_flac_uri"
         private const val KEY_LAST_FLAC_PATH = "last_flac_path"
@@ -266,10 +309,14 @@ class MainActivity : AppCompatActivity(), UsbDacListener, CallAudioListener {
             playbackService?.isVolumeKeyInterceptEnabled = isInterceptVolKeysEnabled
             playbackService?.onPauseRequested = {
                 runOnUiThread {
-                    player.pause()
                     savePlaybackPosition()
                     callAudioHandler.abandonAudioFocus()
-                    releaseUsbToAndroid(isManual = false)
+                    if (player.isExclusiveMode) {
+                        player.pause()
+                        releaseUsbToAndroid(isManual = false)
+                    } else {
+                        player.pause()
+                    }
                 }
             }
             playbackService?.onPlayRequested = {
@@ -294,16 +341,19 @@ class MainActivity : AppCompatActivity(), UsbDacListener, CallAudioListener {
                 contentResolver.takePersistableUriPermission(
                     it, Intent.FLAG_GRANT_READ_URI_PERMISSION
                 )
-            } catch (e: Exception) {
-                // Ignore if provider does not support persistable permissions
+            } catch (_: Exception) {
             }
-            val success = player.loadTrack(this, it)
-            if (success) {
-                saveLastTrackInfo(uri = it.toString(), path = null, frame = 0L)
-                val format = player.playbackState.value.metadata?.formatDescription ?: "Audio"
-                Toast.makeText(this, "$format Track Loaded Successfully", Toast.LENGTH_SHORT).show()
-            } else {
-                Toast.makeText(this, "Failed to load audio file", Toast.LENGTH_LONG).show()
+            lifecycleScope.launch(Dispatchers.IO) {
+                val success = player.loadTrack(this@MainActivity, it)
+                withContext(Dispatchers.Main) {
+                    if (success) {
+                        saveLastTrackInfo(uri = it.toString(), path = null, frame = 0L)
+                        val format = player.playbackState.value.metadata?.formatDescription ?: "Audio"
+                        Toast.makeText(this@MainActivity, "$format Track Loaded Successfully", Toast.LENGTH_SHORT).show()
+                    } else {
+                        Toast.makeText(this@MainActivity, "Failed to load audio file", Toast.LENGTH_LONG).show()
+                    }
+                }
             }
         }
     }
@@ -318,49 +368,38 @@ class MainActivity : AppCompatActivity(), UsbDacListener, CallAudioListener {
         setupListeners()
         observePlaybackState()
 
-        val handled = handleIntent(intent)
-        if (!handled) {
+        if (!handleIntent(intent)) {
             restoreLastPlayedTrack()
-        } else {
-            val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            isRepeatMode = prefs.getBoolean(KEY_REPEAT_ENABLED, false)
-            player.setRepeat(isRepeatMode)
-            updateRepeatUi(isRepeatMode)
-            isHardwareVolumeMode = prefs.getBoolean(KEY_VOLUME_MODE_HW, false)
-            currentHwVolumeStep = prefs.getInt(KEY_HW_VOLUME, 90).coerceAtLeast(30)
-            currentSwVolumePercent = prefs.getInt(KEY_SW_VOLUME, 100)
-            setVolumeMode(isHardwareVolumeMode, savePref = false)
         }
 
-        // Bind Foreground Playback Service
         val serviceIntent = Intent(this, BitPerfectService::class.java)
         bindService(serviceIntent, serviceConnection, Context.BIND_AUTO_CREATE)
 
-        val simFilter = IntentFilter().apply {
-            addAction("com.audiophile.bitperfect.SIMULATE_CALL")
-            addAction("com.audiophile.bitperfect.SIMULATE_MEDIA")
-            addAction("com.audiophile.bitperfect.SIMULATE_PAUSE")
-            addAction("com.audiophile.bitperfect.ACTION_PLAY")
-            addAction("com.audiophile.bitperfect.ACTION_PAUSE")
-            addAction("com.audiophile.bitperfect.ACTION_STOP")
-            addAction("com.audiophile.bitperfect.ACTION_RELEASE")
-            addAction("com.audiophile.bitperfect.ACTION_CLAIM")
-            addAction("com.audiophile.bitperfect.TEST_JAVA_SET_INTERFACE")
-            addAction("com.audiophile.bitperfect.DUMP_USB")
-            addAction("com.audiophile.bitperfect.RESET_USB")
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            registerReceiver(callSimReceiver, simFilter, RECEIVER_EXPORTED)
-        } else {
-            registerReceiver(callSimReceiver, simFilter)
+        val isDebuggable = (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
+        if (isDebuggable) {
+            val simFilter = IntentFilter().apply {
+                addAction("com.audiophile.bitperfect.SIMULATE_CALL")
+                addAction("com.audiophile.bitperfect.SIMULATE_MEDIA")
+                addAction("com.audiophile.bitperfect.SIMULATE_PAUSE")
+                addAction("com.audiophile.bitperfect.ACTION_PLAY")
+                addAction("com.audiophile.bitperfect.ACTION_PAUSE")
+                addAction("com.audiophile.bitperfect.ACTION_STOP")
+                addAction("com.audiophile.bitperfect.ACTION_RELEASE")
+                addAction("com.audiophile.bitperfect.ACTION_CLAIM")
+                addAction("com.audiophile.bitperfect.TEST_JAVA_SET_INTERFACE")
+                addAction("com.audiophile.bitperfect.DUMP_USB")
+                addAction("com.audiophile.bitperfect.RESET_USB")
+            }
+            ContextCompat.registerReceiver(this, callSimReceiver, simFilter, ContextCompat.RECEIVER_NOT_EXPORTED)
+            isSimReceiverRegistered = true
         }
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        if (intent.action == UsbManager.ACTION_USB_DEVICE_ATTACHED) {
-            if (::usbReceiver.isInitialized) {
+        if (intent.action == UsbManager.ACTION_USB_DEVICE_ATTACHED && ::usbReceiver.isInitialized) {
+            lifecycleScope.launch(Dispatchers.IO) {
                 usbReceiver.scanForConnectedAudioDevices()
             }
         }
@@ -370,23 +409,29 @@ class MainActivity : AppCompatActivity(), UsbDacListener, CallAudioListener {
     private fun handleIntent(intent: Intent): Boolean {
         val path = intent.getStringExtra("filePath")
         if (!path.isNullOrEmpty()) {
-            val success = player.loadTrack(path)
-            if (success) {
-                saveLastTrackInfo(uri = null, path = path, frame = 0L)
+            lifecycleScope.launch(Dispatchers.IO) {
+                val success = player.loadTrack(path)
+                if (success) {
+                    saveLastTrackInfo(uri = null, path = path, frame = 0L)
+                }
             }
-            return success
-        } else if (intent.data != null) {
-            val uri = intent.data!!
+            return true
+        }
+        val uri = intent.data
+        if (uri != null) {
             try {
                 contentResolver.takePersistableUriPermission(
                     uri, Intent.FLAG_GRANT_READ_URI_PERMISSION
                 )
-            } catch (e: Exception) {}
-            val success = player.loadTrack(this, uri)
-            if (success) {
-                saveLastTrackInfo(uri = uri.toString(), path = null, frame = 0L)
+            } catch (_: Exception) {
             }
-            return success
+            lifecycleScope.launch(Dispatchers.IO) {
+                val success = player.loadTrack(this@MainActivity, uri)
+                if (success) {
+                    saveLastTrackInfo(uri = uri.toString(), path = null, frame = 0L)
+                }
+            }
+            return true
         }
         return false
     }
@@ -412,9 +457,8 @@ class MainActivity : AppCompatActivity(), UsbDacListener, CallAudioListener {
     }
 
     private fun savePlaybackPosition() {
-        val state = player.playbackState.value
-        val curFrame = state.currentFrame
-        if (curFrame > 0L) {
+        val curFrame = player.playbackState.value.currentFrame
+        if (curFrame >= 0L) {
             val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             prefs.edit().putLong(KEY_LAST_FRAME, curFrame).apply()
         }
@@ -422,78 +466,66 @@ class MainActivity : AppCompatActivity(), UsbDacListener, CallAudioListener {
 
     private fun restoreLastPlayedTrack() {
         val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-
-        // 1. Restore Repeat Mode
-        isRepeatMode = prefs.getBoolean(KEY_REPEAT_ENABLED, false)
-        player.setRepeat(isRepeatMode)
-        updateRepeatUi(isRepeatMode)
-
-        // 2. Restore Volume mode and levels
-        isHardwareVolumeMode = prefs.getBoolean(KEY_VOLUME_MODE_HW, false)
-        currentHwVolumeStep = prefs.getInt(KEY_HW_VOLUME, 90).coerceAtLeast(30)
-        currentSwVolumePercent = prefs.getInt(KEY_SW_VOLUME, 100)
-        setVolumeMode(isHardwareVolumeMode, savePref = false)
-
-        // 3. Restore Track
         val savedPath = prefs.getString(KEY_LAST_FLAC_PATH, null)
         val savedUriStr = prefs.getString(KEY_LAST_FLAC_URI, null)
-        val savedFrame = prefs.getLong(KEY_LAST_FRAME, 0L)
+        val savedFrame = prefs.getLong(KEY_LAST_FRAME, 0L).coerceAtLeast(0L)
 
-        if (!savedPath.isNullOrEmpty()) {
-            val file = java.io.File(savedPath)
-            if (file.exists() && file.canRead()) {
-                val success = player.loadTrack(savedPath)
-                if (success) {
-                    currentFlacPath = savedPath
-                    if (savedFrame > 0L) {
-                        player.seekToFrame(savedFrame)
+        lifecycleScope.launch(Dispatchers.IO) {
+            if (!savedPath.isNullOrEmpty()) {
+                val file = File(savedPath)
+                if (file.exists() && file.canRead()) {
+                    val success = player.loadTrack(savedPath)
+                    if (success) {
+                        currentFlacPath = savedPath
+                        if (savedFrame > 0L) {
+                            player.seekToFrame(savedFrame)
+                        }
+                        Log.i("MainActivity", "Successfully restored last played track from path: $savedPath at frame $savedFrame")
+                        return@launch
                     }
-                    Log.i("MainActivity", "Successfully restored last played FLAC from path: $savedPath at frame $savedFrame")
-                    return
                 }
             }
-        }
 
-        if (!savedUriStr.isNullOrEmpty()) {
-            try {
-                val uri = Uri.parse(savedUriStr)
+            if (!savedUriStr.isNullOrEmpty()) {
                 try {
-                    contentResolver.takePersistableUriPermission(
-                        uri, Intent.FLAG_GRANT_READ_URI_PERMISSION
-                    )
-                } catch (e: Exception) {}
-
-                val success = player.loadTrack(this, uri)
-                if (success) {
-                    currentFlacUriString = savedUriStr
-                    if (savedFrame > 0L) {
-                        player.seekToFrame(savedFrame)
+                    val uri = Uri.parse(savedUriStr)
+                    try {
+                        contentResolver.takePersistableUriPermission(
+                            uri, Intent.FLAG_GRANT_READ_URI_PERMISSION
+                        )
+                    } catch (_: Exception) {
                     }
-                    Log.i("MainActivity", "Successfully restored last played FLAC from URI: $savedUriStr at frame $savedFrame")
-                    return
-                } else {
-                    Log.w("MainActivity", "Failed to load saved FLAC URI: $savedUriStr")
+                    val success = player.loadTrack(this@MainActivity, uri)
+                    if (success) {
+                        currentFlacUriString = savedUriStr
+                        if (savedFrame > 0L) {
+                            player.seekToFrame(savedFrame)
+                        }
+                        Log.i("MainActivity", "Successfully restored last played track from URI: $savedUriStr at frame $savedFrame")
+                        return@launch
+                    } else {
+                        Log.w("MainActivity", "Failed to load saved track URI: $savedUriStr")
+                    }
+                } catch (e: Exception) {
+                    Log.w("MainActivity", "Error restoring saved track URI: ${e.message}", e)
+                }
+            }
+
+            try {
+                val persistedList = contentResolver.persistedUriPermissions
+                val lastPerm = persistedList.lastOrNull { it.isReadPermission }
+                if (lastPerm != null) {
+                    val uri = lastPerm.uri
+                    val success = player.loadTrack(this@MainActivity, uri)
+                    if (success) {
+                        currentFlacUriString = uri.toString()
+                        saveLastTrackInfo(uri = uri.toString(), path = null, frame = 0L)
+                        Log.i("MainActivity", "Restored track from persistedUriPermissions: $uri")
+                    }
                 }
             } catch (e: Exception) {
-                Log.w("MainActivity", "Error restoring saved FLAC URI: ${e.message}", e)
+                Log.w("MainActivity", "Error querying persistedUriPermissions: ${e.message}")
             }
-        }
-
-        // Smart fallback: If SharedPreferences has no track yet, check persistedUriPermissions
-        try {
-            val persistedList = contentResolver.persistedUriPermissions
-            val lastPerm = persistedList.lastOrNull { it.isReadPermission }
-            if (lastPerm != null) {
-                val uri = lastPerm.uri
-                val success = player.loadTrack(this, uri)
-                if (success) {
-                    currentFlacUriString = uri.toString()
-                    saveLastTrackInfo(uri = uri.toString(), path = null, frame = 0L)
-                    Log.i("MainActivity", "Restored FLAC from persistedUriPermissions: $uri")
-                }
-            }
-        } catch (e: Exception) {
-            Log.w("MainActivity", "Error querying persistedUriPermissions: ${e.message}")
         }
     }
 
@@ -553,27 +585,56 @@ class MainActivity : AppCompatActivity(), UsbDacListener, CallAudioListener {
         usbReceiver.register()
         callAudioHandler = CallAudioHandler(this, this).apply {
             isPlayerPlaying = { player.playbackState.value.status == PlayerStatus.PLAYING }
+            isHoldingDac = { player.isUsbBitPerfectActive() }
             isManuallyReleased = { usbReceiver.isManuallyReleased }
-            onFastReleaseUsb = { player.fastReleaseToKernel() }
+            onFastReleaseUsb = {
+                lifecycleScope.launch(Dispatchers.IO) {
+                    player.fastReleaseToKernel()
+                }
+            }
         }
-        player.setPersistHwVolOnRelease(isPersistHwVolOnReleaseEnabled)
     }
 
     private fun setupListeners() {
+        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+        // Load ALL saved preferences BEFORE applying volume mode or touching the DAC.
+        isRepeatMode = prefs.getBoolean(KEY_REPEAT_ENABLED, false)
+        player.setRepeat(isRepeatMode)
+        updateRepeatUi(isRepeatMode)
+
+        isLockHwVolOnSwEnabled = prefs.getBoolean(KEY_LOCK_HW_VOL_ON_SW, true)
+        swLockHwVolOnSw.isChecked = isLockHwVolOnSwEnabled
+
+        isPersistHwVolOnReleaseEnabled = prefs.getBoolean(KEY_PERSIST_HW_VOL_ON_RELEASE, true)
+        swPersistHwVolOnRelease.isChecked = isPersistHwVolOnReleaseEnabled
+        player.setPersistHwVolOnRelease(isPersistHwVolOnReleaseEnabled)
+
+        isInterceptVolKeysEnabled = prefs.getBoolean(KEY_INTERCEPT_VOL_KEYS, true)
+        swInterceptVolKeys.isChecked = isInterceptVolKeysEnabled
+        playbackService?.isVolumeKeyInterceptEnabled = isInterceptVolKeysEnabled
+
+        isVolKeysFollowActiveModeEnabled = prefs.getBoolean(KEY_VOL_KEYS_FOLLOW_ACTIVE_MODE, true)
+        swVolKeysFollowActiveMode.isChecked = isVolKeysFollowActiveModeEnabled
+        player.followActiveModeForVolKeys = isVolKeysFollowActiveModeEnabled
+
+        isHardwareVolumeMode = prefs.getBoolean(KEY_VOLUME_MODE_HW, false)
+        currentHwVolumeStep = prefs.getInt(KEY_HW_VOLUME, 90).coerceIn(0, 100)
+        currentSwVolumePercent = prefs.getInt(KEY_SW_VOLUME, 100).coerceIn(0, 100)
+
         val dacHeaderClickListener = View.OnClickListener {
             if (usbReceiver.getConnectedDac() == null) {
                 Toast.makeText(this, "Scanning for USB DAC...", Toast.LENGTH_SHORT).show()
-                val found = usbReceiver.scanForConnectedAudioDevices()
-                if (!found) {
-                    Toast.makeText(this, "No USB DAC detected. Check OTG cable.", Toast.LENGTH_SHORT).show()
+                lifecycleScope.launch(Dispatchers.IO) {
+                    val found = usbReceiver.scanForConnectedAudioDevices()
+                    if (!found) {
+                        withContext(Dispatchers.Main) {
+                            Toast.makeText(this@MainActivity, "No USB DAC detected. Check OTG cable.", Toast.LENGTH_SHORT).show()
+                        }
+                    }
                 }
             } else {
-                val dump = usbDriver.getDeviceDump()
-                AlertDialog.Builder(this)
-                    .setTitle("USB Audio Class Inspector")
-                    .setMessage(dump)
-                    .setPositiveButton("Close", null)
-                    .show()
+                showDacInspector()
             }
         }
         viewDacIndicator.setOnClickListener(dacHeaderClickListener)
@@ -587,8 +648,6 @@ class MainActivity : AppCompatActivity(), UsbDacListener, CallAudioListener {
         btnToggleUsbExclusive.setOnClickListener {
             toggleUsbExclusiveMode()
         }
-
-        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
         val exclusiveModeEnabled = prefs.getBoolean(KEY_EXCLUSIVE_MODE, true)
         swExclusiveMode.isChecked = exclusiveModeEnabled
@@ -615,22 +674,7 @@ class MainActivity : AppCompatActivity(), UsbDacListener, CallAudioListener {
         swAutoResume.isChecked = autoResume
         callAudioHandler.autoResumeEnabled = autoResume
 
-        isLockHwVolOnSwEnabled = prefs.getBoolean(KEY_LOCK_HW_VOL_ON_SW, true)
-        swLockHwVolOnSw.isChecked = isLockHwVolOnSwEnabled
-
-        isPersistHwVolOnReleaseEnabled = prefs.getBoolean(KEY_PERSIST_HW_VOL_ON_RELEASE, true)
-        swPersistHwVolOnRelease.isChecked = isPersistHwVolOnReleaseEnabled
-        player.setPersistHwVolOnRelease(isPersistHwVolOnReleaseEnabled)
-
-        isInterceptVolKeysEnabled = prefs.getBoolean(KEY_INTERCEPT_VOL_KEYS, true)
-        swInterceptVolKeys.isChecked = isInterceptVolKeysEnabled
-        playbackService?.isVolumeKeyInterceptEnabled = isInterceptVolKeysEnabled
-
-        isVolKeysFollowActiveModeEnabled = prefs.getBoolean(KEY_VOL_KEYS_FOLLOW_ACTIVE_MODE, true)
-        swVolKeysFollowActiveMode.isChecked = isVolKeysFollowActiveModeEnabled
-        player.followActiveModeForVolKeys = isVolKeysFollowActiveModeEnabled
-
-        val bufferPreset = prefs.getInt(KEY_BUFFER_PRESET, 1)
+        val bufferPreset = prefs.getInt(KEY_BUFFER_PRESET, 1).coerceIn(0, 2)
         player.setBufferPreset(bufferPreset)
         when (bufferPreset) {
             0 -> toggleGroupBuffer.check(R.id.btnBufferLow)
@@ -647,10 +691,19 @@ class MainActivity : AppCompatActivity(), UsbDacListener, CallAudioListener {
                 }
                 player.setBufferPreset(newPreset)
                 getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit().putInt(KEY_BUFFER_PRESET, newPreset).apply()
-                val presetName = when (newPreset) {
-                    0 -> "4ms Low Latency (Ultra-responsive)"
-                    2 -> "64ms High Stability (Maximum jitter immunity)"
-                    else -> "16ms Balanced (Audiophile default)"
+                val isHs = usbReceiver.getConnectedDac()?.capabilities?.isHighSpeed ?: true
+                val presetName = if (isHs) {
+                    when (newPreset) {
+                        0 -> "4ms Low Latency (High-Speed)"
+                        2 -> "64ms High Stability (High-Speed)"
+                        else -> "16ms Balanced (High-Speed)"
+                    }
+                } else {
+                    when (newPreset) {
+                        0 -> "32ms Low Latency (Full-Speed)"
+                        2 -> "128ms High Stability (Full-Speed)"
+                        else -> "64ms Balanced (Full-Speed)"
+                    }
                 }
                 Toast.makeText(this, "USB Buffer: $presetName", Toast.LENGTH_SHORT).show()
             }
@@ -689,7 +742,7 @@ class MainActivity : AppCompatActivity(), UsbDacListener, CallAudioListener {
         swAutoResume.setOnCheckedChangeListener { _, isChecked ->
             callAudioHandler.autoResumeEnabled = isChecked
             getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit().putBoolean(KEY_AUTO_RESUME, isChecked).apply()
-            val msg = if (isChecked) "Auto-resume FLAC after call / media ENABLED" else "Auto-resume FLAC DISABLED"
+            val msg = if (isChecked) "Auto-resume playback after call / media ENABLED" else "Auto-resume playback DISABLED"
             Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
         }
 
@@ -697,12 +750,6 @@ class MainActivity : AppCompatActivity(), UsbDacListener, CallAudioListener {
             isLockHwVolOnSwEnabled = isChecked
             getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit().putBoolean(KEY_LOCK_HW_VOL_ON_SW, isChecked).apply()
             if (!isHardwareVolumeMode) {
-                if (isChecked) {
-                    val hwFraction = currentHwVolumeStep / 100.0f
-                    player.setVolume(hwFraction, isHardware = true)
-                } else {
-                    player.setVolume(1.0f, isHardware = true)
-                }
                 setVolumeMode(isHw = false, savePref = false)
             }
             val msg = if (isChecked) "HW DAC volume locked at current step in SW mode" else "HW DAC volume resets to 0 dB Unity Gain in SW mode"
@@ -754,39 +801,8 @@ class MainActivity : AppCompatActivity(), UsbDacListener, CallAudioListener {
                     callAudioHandler.resetMediaActive()
                     callAudioHandler.requestAudioFocus()
                     if (player.isExclusiveMode) {
-                        if (usbReceiver.isReleasedToAndroid) {
-                            lifecycleScope.launch(Dispatchers.IO) {
-                                val success = usbReceiver.reacquireExclusiveControl()
-                                val dac = usbReceiver.getConnectedDac()
-                                if (success && dac != null) {
-                                    player.attachDac(dac)
-                                    withContext(Dispatchers.Main) {
-                                        updateUsbExclusiveUi(isExclusive = true)
-                                        restoreVolumeStateToPlayer()
-                                        player.play()
-                                    }
-                                } else {
-                                    withContext(Dispatchers.Main) {
-                                        Toast.makeText(this@MainActivity, "Connect a USB DAC or tap SCAN FOR DAC", Toast.LENGTH_SHORT).show()
-                                    }
-                                }
-                            }
-                        } else {
-                            var dac = usbReceiver.getConnectedDac()
-                            if (dac == null) {
-                                usbReceiver.scanForConnectedAudioDevices()
-                                dac = usbReceiver.getConnectedDac()
-                            }
-                            if (dac != null) {
-                                player.attachDac(dac)
-                                restoreVolumeStateToPlayer()
-                                player.play()
-                            } else {
-                                Toast.makeText(this@MainActivity, "Connect a USB DAC to resume playback", Toast.LENGTH_SHORT).show()
-                            }
-                        }
+                        reacquireAndPlay()
                     } else {
-                        // Shared mode: resume immediately through MediaPlayer
                         restoreVolumeStateToPlayer()
                         player.resume()
                     }
@@ -798,43 +814,14 @@ class MainActivity : AppCompatActivity(), UsbDacListener, CallAudioListener {
                     callAudioHandler.resetMediaActive()
                     callAudioHandler.requestAudioFocus()
                     if (player.isExclusiveMode) {
-                        if (usbReceiver.isReleasedToAndroid) {
-                            lifecycleScope.launch(Dispatchers.IO) {
-                                val success = usbReceiver.reacquireExclusiveControl()
-                                val dac = usbReceiver.getConnectedDac()
-                                if (success && dac != null) {
-                                    player.attachDac(dac)
-                                    withContext(Dispatchers.Main) {
-                                        updateUsbExclusiveUi(isExclusive = true)
-                                        restoreVolumeStateToPlayer()
-                                        player.play()
-                                    }
-                                } else {
-                                    withContext(Dispatchers.Main) {
-                                        Toast.makeText(this@MainActivity, "Connect a USB DAC or tap SCAN FOR DAC", Toast.LENGTH_SHORT).show()
-                                    }
-                                }
-                            }
+                        if (state.metadata == null) {
+                            Toast.makeText(this, "Select an audio track to play", Toast.LENGTH_SHORT).show()
                         } else {
-                            var dac = usbReceiver.getConnectedDac()
-                            if (dac == null) {
-                                usbReceiver.scanForConnectedAudioDevices()
-                                dac = usbReceiver.getConnectedDac()
-                            }
-                            if (dac == null) {
-                                Toast.makeText(this@MainActivity, "Connect a USB DAC to start playback", Toast.LENGTH_SHORT).show()
-                            } else if (state.metadata == null) {
-                                Toast.makeText(this@MainActivity, "Select an audio track to play", Toast.LENGTH_SHORT).show()
-                            } else {
-                                player.attachDac(dac)
-                                restoreVolumeStateToPlayer()
-                                player.play()
-                            }
+                            reacquireAndPlay()
                         }
                     } else {
-                        // Shared mode: standard playback
                         if (state.metadata == null) {
-                            Toast.makeText(this@MainActivity, "Select an audio track to play", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(this, "Select an audio track to play", Toast.LENGTH_SHORT).show()
                         } else {
                             restoreVolumeStateToPlayer()
                             player.play()
@@ -852,48 +839,48 @@ class MainActivity : AppCompatActivity(), UsbDacListener, CallAudioListener {
             if (player.isExclusiveMode) {
                 releaseUsbToAndroid(isManual = false)
             }
-            val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            prefs.edit().putLong(KEY_LAST_FRAME, 0L).apply()
+            val prefsStop = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            prefsStop.edit().putLong(KEY_LAST_FRAME, 0L).apply()
         }
 
         btnRepeat.setOnClickListener {
             isRepeatMode = !isRepeatMode
             player.setRepeat(isRepeatMode)
             updateRepeatUi(isRepeatMode)
-            val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            prefs.edit().putBoolean(KEY_REPEAT_ENABLED, isRepeatMode).apply()
+            getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit().putBoolean(KEY_REPEAT_ENABLED, isRepeatMode).apply()
             val msg = if (isRepeatMode) "Repeat: ON (Seamless Loop)" else "Repeat: OFF"
             Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
         }
 
-        btnDacInspector.setOnClickListener {
-            val dump = usbDriver.getDeviceDump()
-            AlertDialog.Builder(this)
-                .setTitle("USB Audio Class Inspector")
-                .setMessage(dump)
-                .setPositiveButton("Close", null)
-                .show()
-        }
+        btnDacInspector.setOnClickListener { showDacInspector() }
 
-        btnModeHw.setOnClickListener {
-            setVolumeMode(isHw = true)
-        }
+        btnModeHw.setOnClickListener { setVolumeMode(isHw = true) }
 
-        btnModeSw.setOnClickListener {
-            setVolumeMode(isHw = false)
-        }
+        btnModeSw.setOnClickListener { setVolumeMode(isHw = false) }
 
         seekBarProgress.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-            var userDragging = false
             override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
                 if (fromUser) {
-                    val fraction = progress / 1000.0f
-                    player.seekToPercent(fraction)
+                    val meta = player.playbackState.value.metadata
+                    if (meta != null) {
+                        val previewSec = (meta.durationSeconds * (progress / 1000.0)).toLong()
+                        tvCurrentTime.text = formatTime(previewSec)
+                    }
+                    if (!isUserDraggingSeekBar) {
+                        player.seekToPercent(progress / 1000.0f)
+                        savePlaybackPosition()
+                    }
                 }
             }
-            override fun onStartTrackingTouch(seekBar: SeekBar?) { userDragging = true }
+
+            override fun onStartTrackingTouch(seekBar: SeekBar?) {
+                isUserDraggingSeekBar = true
+            }
+
             override fun onStopTrackingTouch(seekBar: SeekBar?) {
-                userDragging = false
+                isUserDraggingSeekBar = false
+                val progress = seekBar?.progress ?: return
+                player.seekToPercent(progress / 1000.0f)
                 savePlaybackPosition()
             }
         })
@@ -904,21 +891,65 @@ class MainActivity : AppCompatActivity(), UsbDacListener, CallAudioListener {
                     applyVolume(progress)
                 }
             }
+
             override fun onStartTrackingTouch(seekBar: SeekBar?) {}
             override fun onStopTrackingTouch(seekBar: SeekBar?) {}
         })
 
-        // Initialize volume mode from saved preferences
-        val savedHw = prefs.getBoolean(KEY_VOLUME_MODE_HW, false)
-        setVolumeMode(isHw = savedHw, savePref = false)
+        // Apply loaded saved volume mode once, without sending transient 100% beforehand.
+        setVolumeMode(isHw = isHardwareVolumeMode, savePref = false)
+    }
+
+    private fun showDacInspector() {
+        lifecycleScope.launch(Dispatchers.IO) {
+            val dump = usbDriver.getDeviceDump()
+            withContext(Dispatchers.Main) {
+                if (!isFinishing && !isDestroyed) {
+                    AlertDialog.Builder(this@MainActivity)
+                        .setTitle("USB Audio Class Inspector")
+                        .setMessage(dump)
+                        .setPositiveButton("Close", null)
+                        .show()
+                }
+            }
+        }
+    }
+
+    private fun reacquireAndPlay() {
+        lifecycleScope.launch(Dispatchers.IO) {
+            val dac = usbTransitionMutex.withLock {
+                if (usbReceiver.isReleasedToAndroid || usbReceiver.getConnectedDac() == null) {
+                    val success = usbReceiver.reacquireExclusiveControl()
+                    if (!success) return@withLock null
+                }
+                val connected = usbReceiver.getConnectedDac()
+                if (connected != null && (lastAttachedDac !== connected || !usbDriver.isDeviceOpen())) {
+                    player.attachDac(connected)
+                    lastAttachedDac = connected
+                }
+                connected
+            }
+            if (dac != null) {
+                withContext(Dispatchers.Main) {
+                    if (isFinishing || isDestroyed) return@withContext
+                    updateUsbExclusiveUi(isExclusive = true)
+                    restoreVolumeStateToPlayer()
+                    player.play()
+                }
+            } else {
+                withContext(Dispatchers.Main) {
+                    if (isFinishing || isDestroyed) return@withContext
+                    Toast.makeText(this@MainActivity, "Connect a USB DAC or tap SCAN FOR DAC", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
     }
 
     private fun setVolumeMode(isHw: Boolean, savePref: Boolean = true) {
         isHardwareVolumeMode = isHw
         player.isHardwareVolume = isHw
         if (savePref) {
-            val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            prefs.edit().putBoolean(KEY_VOLUME_MODE_HW, isHw).apply()
+            getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit().putBoolean(KEY_VOLUME_MODE_HW, isHw).apply()
         }
         btnModeHw.text = "🎛️ HW VOL ($currentHwVolumeStep)"
         btnModeSw.text = "💻 SW VOL ($currentSwVolumePercent)"
@@ -930,7 +961,6 @@ class MainActivity : AppCompatActivity(), UsbDacListener, CallAudioListener {
             seekBarVolume.max = 100
             seekBarVolume.progress = currentHwVolumeStep
             tvVolumeModeDesc.text = "100-step hardware DAC gain (0.5 dB/step) via USB Feature Unit (100% Bit-Perfect Direct Stream)"
-            // In HW mode, ensure software volume is 100% unity gain
             player.setVolume(1.0f, isHardware = false)
             applyVolume(currentHwVolumeStep, savePref = false, targetIsHw = true)
         } else {
@@ -959,33 +989,32 @@ class MainActivity : AppCompatActivity(), UsbDacListener, CallAudioListener {
     }
 
     private fun applyVolume(value: Int, savePref: Boolean = true, setPlayer: Boolean = true, targetIsHw: Boolean = isHardwareVolumeMode) {
+        val clamped = value.coerceIn(0, 100)
         if (targetIsHw) {
-            currentHwVolumeStep = value.coerceIn(0, 100)
+            currentHwVolumeStep = clamped
             btnModeHw.text = "🎛️ HW VOL ($currentHwVolumeStep)"
             if (isHardwareVolumeMode) {
                 seekBarVolume.progress = currentHwVolumeStep
-                val fraction = currentHwVolumeStep / 100.0f
                 if (setPlayer) {
-                    player.setVolume(fraction, isHardware = true)
+                    player.setVolume(currentHwVolumeStep / 100.0f, isHardware = true)
                 }
                 val db = -50.0f + (currentHwVolumeStep * 0.50f)
-                if (currentHwVolumeStep == 100) {
-                    tvVolumeLabel.text = "Level 100 / 100 (0.0 dB - Hardware DAC)"
+                tvVolumeLabel.text = if (currentHwVolumeStep == 100) {
+                    "Level 100 / 100 (0.0 dB - Hardware DAC)"
                 } else {
-                    tvVolumeLabel.text = String.format(Locale.US, "Level %d / 100 (%.1f dB - Hardware DAC)", currentHwVolumeStep, db)
+                    String.format(Locale.US, "Level %d / 100 (%.1f dB - Hardware DAC)", currentHwVolumeStep, db)
                 }
             } else {
                 if (setPlayer) {
-                    val fraction = currentHwVolumeStep / 100.0f
-                    player.setVolume(fraction, isHardware = true)
+                    player.setVolume(currentHwVolumeStep / 100.0f, isHardware = true)
                 }
                 if (isLockHwVolOnSwEnabled) {
                     val hwDb = -50.0f + (currentHwVolumeStep * 0.50f)
                     val hwStatus = if (currentHwVolumeStep == 100) "0.0 dB" else String.format(Locale.US, "%.1f dB", hwDb)
-                    if (currentSwVolumePercent == 100) {
-                        tvVolumeLabel.text = "100% (Bit-Perfect Direct • HW Locked: Lvl $currentHwVolumeStep [$hwStatus])"
+                    tvVolumeLabel.text = if (currentSwVolumePercent == 100) {
+                        "100% (Bit-Perfect Direct • HW Locked: Lvl $currentHwVolumeStep [$hwStatus])"
                     } else {
-                        tvVolumeLabel.text = "$currentSwVolumePercent% (64-bit Scaled • HW Locked: Lvl $currentHwVolumeStep [$hwStatus])"
+                        "$currentSwVolumePercent% (64-bit Scaled • HW Locked: Lvl $currentHwVolumeStep [$hwStatus])"
                     }
                     tvVolumeModeDesc.text = String.format(
                         Locale.US,
@@ -995,45 +1024,43 @@ class MainActivity : AppCompatActivity(), UsbDacListener, CallAudioListener {
                 }
             }
             if (savePref) {
-                val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                prefs.edit().putInt(KEY_HW_VOLUME, currentHwVolumeStep).apply()
+                getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit().putInt(KEY_HW_VOLUME, currentHwVolumeStep).apply()
             }
         } else {
-            currentSwVolumePercent = value.coerceIn(0, 100)
+            currentSwVolumePercent = clamped
             btnModeSw.text = "💻 SW VOL ($currentSwVolumePercent)"
             if (!isHardwareVolumeMode) {
                 seekBarVolume.progress = currentSwVolumePercent
-                val fraction = currentSwVolumePercent / 100.0f
                 if (setPlayer) {
-                    player.setVolume(fraction, isHardware = false)
+                    player.setVolume(currentSwVolumePercent / 100.0f, isHardware = false)
                 }
                 if (isLockHwVolOnSwEnabled) {
                     val hwDb = -50.0f + (currentHwVolumeStep * 0.50f)
                     val hwStatus = if (currentHwVolumeStep == 100) "0.0 dB" else String.format(Locale.US, "%.1f dB", hwDb)
-                    if (currentSwVolumePercent == 100) {
-                        tvVolumeLabel.text = "100% (Bit-Perfect Direct • HW Locked: Lvl $currentHwVolumeStep [$hwStatus])"
+                    tvVolumeLabel.text = if (currentSwVolumePercent == 100) {
+                        "100% (Bit-Perfect Direct • HW Locked: Lvl $currentHwVolumeStep [$hwStatus])"
                     } else {
-                        tvVolumeLabel.text = "$currentSwVolumePercent% (64-bit Scaled • HW Locked: Lvl $currentHwVolumeStep [$hwStatus])"
+                        "$currentSwVolumePercent% (64-bit Scaled • HW Locked: Lvl $currentHwVolumeStep [$hwStatus])"
                     }
                 } else {
-                    if (currentSwVolumePercent == 100) {
-                        tvVolumeLabel.text = "100% (Bit-Perfect Direct • HW: Unity Gain 0.0 dB)"
+                    tvVolumeLabel.text = if (currentSwVolumePercent == 100) {
+                        "100% (Bit-Perfect Direct • HW: Unity Gain 0.0 dB)"
                     } else {
-                        tvVolumeLabel.text = "$currentSwVolumePercent% (64-bit Scaled • HW: Unity Gain 0.0 dB)"
+                        "$currentSwVolumePercent% (64-bit Scaled • HW: Unity Gain 0.0 dB)"
                     }
                 }
             } else {
                 if (setPlayer) {
-                    val fraction = currentSwVolumePercent / 100.0f
-                    player.setVolume(fraction, isHardware = false)
+                    player.setVolume(currentSwVolumePercent / 100.0f, isHardware = false)
                 }
             }
             if (savePref) {
-                val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                prefs.edit().putInt(KEY_SW_VOLUME, currentSwVolumePercent).apply()
+                getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit().putInt(KEY_SW_VOLUME, currentSwVolumePercent).apply()
             }
         }
-        playbackService?.syncVolumeProvider(value)
+        if (targetIsHw == isHardwareVolumeMode) {
+            playbackService?.syncVolumeProvider(clamped)
+        }
     }
 
     private fun restoreVolumeStateToPlayer() {
@@ -1048,26 +1075,22 @@ class MainActivity : AppCompatActivity(), UsbDacListener, CallAudioListener {
             return
         }
 
-        if (usbReceiver.getConnectedDac() == null) {
-            Toast.makeText(this, "Scanning for USB DAC...", Toast.LENGTH_SHORT).show()
-            val found = usbReceiver.scanForConnectedAudioDevices()
-            if (!found) {
-                Toast.makeText(this, "No USB DAC detected. Check OTG cable connection.", Toast.LENGTH_SHORT).show()
-            }
-            return
-        }
-
         if (usbReceiver.isReleasedToAndroid) {
             btnToggleUsbExclusive.isEnabled = false
             lifecycleScope.launch(Dispatchers.IO) {
-                val success = usbReceiver.reacquireExclusiveControl()
-                val dac = usbReceiver.getConnectedDac()
-                if (success && dac != null) {
-                    player.attachDac(dac)
+                val pair = usbTransitionMutex.withLock {
+                    val success = usbReceiver.reacquireExclusiveControl()
+                    val dac = usbReceiver.getConnectedDac()
+                    if (success && dac != null && (lastAttachedDac !== dac || !usbDriver.isDeviceOpen())) {
+                        player.attachDac(dac)
+                        lastAttachedDac = dac
+                    }
+                    Pair(success, dac)
                 }
                 withContext(Dispatchers.Main) {
+                    if (isFinishing || isDestroyed) return@withContext
                     btnToggleUsbExclusive.isEnabled = true
-                    if (success && dac != null) {
+                    if (pair.first && pair.second != null) {
                         updateUsbExclusiveUi(isExclusive = true)
                         restoreVolumeStateToPlayer()
                         Toast.makeText(this@MainActivity, "Exclusive USB Bit-Perfect Control Re-acquired!", Toast.LENGTH_SHORT).show()
@@ -1076,19 +1099,37 @@ class MainActivity : AppCompatActivity(), UsbDacListener, CallAudioListener {
                     }
                 }
             }
-        } else {
-            releaseUsbToAndroid(isManual = true)
-            Toast.makeText(this, "USB DAC released. Android OS and other apps can now use the DAC!", Toast.LENGTH_LONG).show()
+            return
         }
+
+        if (usbReceiver.getConnectedDac() == null) {
+            Toast.makeText(this, "Scanning for USB DAC...", Toast.LENGTH_SHORT).show()
+            lifecycleScope.launch(Dispatchers.IO) {
+                val found = usbReceiver.scanForConnectedAudioDevices()
+                if (!found) {
+                    withContext(Dispatchers.Main) {
+                        if (isFinishing || isDestroyed) return@withContext
+                        Toast.makeText(this@MainActivity, "No USB DAC detected. Check OTG cable connection.", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+            return
+        }
+
+        releaseUsbToAndroid(isManual = true)
+        Toast.makeText(this, "USB DAC released. Android OS and other apps can now use the DAC!", Toast.LENGTH_LONG).show()
     }
 
     private fun releaseUsbToAndroid(isManual: Boolean = false) {
         if (usbReceiver.getConnectedDac() != null && !usbReceiver.isReleasedToAndroid) {
             updateUsbExclusiveUi(isExclusive = false)
             lifecycleScope.launch(Dispatchers.IO) {
-                player.pauseAndReleaseUsbToAndroid()
-                usbReceiver.markReleasedToAndroid(isManual = isManual)
-                callAudioHandler.refreshSystemAudioRouting()
+                usbTransitionMutex.withLock {
+                    player.pauseAndReleaseUsbToAndroid()
+                    usbReceiver.releaseExclusiveControl(isManual = isManual, beforeClose = {})
+                    lastAttachedDac = null
+                    callAudioHandler.refreshSystemAudioRouting()
+                }
             }
         }
     }
@@ -1127,7 +1168,7 @@ class MainActivity : AppCompatActivity(), UsbDacListener, CallAudioListener {
             return
         }
 
-        if (usbReceiver.getConnectedDac() == null) {
+        if (usbReceiver.getConnectedDac() == null && !usbReceiver.isReleasedToAndroid) {
             tvUsbExclusiveStatus.text = "No DAC Connected"
             tvUsbExclusiveStatus.setTextColor(getColor(R.color.text_muted))
             btnToggleUsbExclusive.text = "SCAN FOR DAC"
@@ -1176,26 +1217,35 @@ class MainActivity : AppCompatActivity(), UsbDacListener, CallAudioListener {
         }
     }
 
+    private fun shouldInterceptVolumeKeys(): Boolean {
+        return isInterceptVolKeysEnabled &&
+            player.isExclusiveMode &&
+            usbReceiver.getConnectedDac() != null &&
+            !usbReceiver.isReleasedToAndroid
+    }
+
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        if (isInterceptVolKeysEnabled && (event.keyCode == KeyEvent.KEYCODE_VOLUME_UP || event.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN)) {
+        if (shouldInterceptVolumeKeys() &&
+            (event.keyCode == KeyEvent.KEYCODE_VOLUME_UP || event.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN)
+        ) {
             if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
                 val direction = if (event.keyCode == KeyEvent.KEYCODE_VOLUME_UP) +1 else -1
                 player.adjustVolume(direction, stepDelta = 5)
             }
-            return true // Consume both ACTION_DOWN and ACTION_UP so Android system volume UI never shows
+            return true
         }
         return super.dispatchKeyEvent(event)
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
-        if (isInterceptVolKeysEnabled && (keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN)) {
+        if (shouldInterceptVolumeKeys() && (keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN)) {
             return true
         }
         return super.onKeyDown(keyCode, event)
     }
 
     override fun onKeyUp(keyCode: Int, event: KeyEvent?): Boolean {
-        if (isInterceptVolKeysEnabled && (keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN)) {
+        if (shouldInterceptVolumeKeys() && (keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN)) {
             return true
         }
         return super.onKeyUp(keyCode, event)
@@ -1205,7 +1255,6 @@ class MainActivity : AppCompatActivity(), UsbDacListener, CallAudioListener {
         lifecycleScope.launch {
             var lastStatus: PlayerStatus? = null
             player.playbackState.collectLatest { state ->
-                // Update Play/Pause button and service notification when status changes
                 if (state.status != lastStatus) {
                     lastStatus = state.status
                     if (state.status == PlayerStatus.PLAYING) {
@@ -1213,38 +1262,41 @@ class MainActivity : AppCompatActivity(), UsbDacListener, CallAudioListener {
                         playbackService?.startForegroundWithNotification(state.metadata, true)
                     } else {
                         btnPlayPause.text = getString(R.string.btn_play)
-                        if (state.status == PlayerStatus.PAUSED) {
+                        if (state.status == PlayerStatus.PAUSED || state.status == PlayerStatus.STOPPED) {
                             playbackService?.updateNotification(state.metadata, false)
                         }
                     }
                 }
 
-                // Update Bit-Perfect Verification Monitor
                 val meta = state.metadata
                 if (state.isBitPerfectLocked && meta != null) {
-                    val isDsd = meta.artist.contains("DSD")
-                    if (isDsd) {
+                    if (isDsdMetadata(meta)) {
+                        val dsdLabel = meta.format.takeIf { it.isNotBlank() } ?: meta.artist
                         tvBitPerfectBadge.text = "BIT-PERFECT DSD LOCKED (DoP 1.1)"
                         tvBitPerfectBadge.setTextColor(getColor(R.color.accent_green))
-                        tvSourceFormat.text = "${meta.artist} (DoP 1.1)"
-                        tvDacFormat.text = "${meta.sampleRate / 1000.0} kHz / 24-bit DoP PCM"
+                        tvSourceFormat.text = "$dsdLabel (DoP 1.1)"
+                        tvDacFormat.text = String.format(Locale.US, "%.1f kHz / 24-bit DoP PCM", meta.sampleRate / 1000.0)
                         tvBypassStatus.text = "✓ Android AudioFlinger Bypassed  •  DoP 1.1 Active  •  0 Resampling"
                     } else {
                         tvBitPerfectBadge.text = "BIT-PERFECT LOCKED (DIRECT HARDWARE)"
                         tvBitPerfectBadge.setTextColor(getColor(R.color.accent_green))
-                        tvSourceFormat.text = "${meta.sampleRate / 1000.0} kHz / ${meta.bitsPerSample}-bit"
-                        tvDacFormat.text = "${meta.sampleRate / 1000.0} kHz / ${meta.bitsPerSample}-bit PCM"
+                        tvSourceFormat.text = String.format(Locale.US, "%.1f kHz / %d-bit", meta.sampleRate / 1000.0, meta.bitsPerSample)
+                        tvDacFormat.text = String.format(Locale.US, "%.1f kHz / %d-bit PCM", meta.sampleRate / 1000.0, meta.bitsPerSample)
                         tvBypassStatus.text = "✓ Android AudioFlinger Bypassed  •  0 Resampling  •  0 Dither"
                     }
-                } else if (!player.isExclusiveMode) {
+                } else if (!player.isExclusiveMode ||
+                    ((state.status == PlayerStatus.PLAYING ||
+                        (state.status == PlayerStatus.PAUSED && usbReceiver.getConnectedDac() != null && !usbReceiver.isReleasedToAndroid)) &&
+                        !player.isUsingNativeDac())
+                ) {
                     tvBitPerfectBadge.text = "SHARED ANDROID AUDIO (NON-EXCLUSIVE)"
                     tvBitPerfectBadge.setTextColor(getColor(R.color.accent_cyan))
-                    tvSourceFormat.text = state.metadata?.let { "${it.sampleRate / 1000.0} kHz / ${it.bitsPerSample}-bit" } ?: "-- kHz / -- bit"
+                    tvSourceFormat.text = meta?.let { String.format(Locale.US, "%.1f kHz / %d-bit", it.sampleRate / 1000.0, it.bitsPerSample) } ?: "-- kHz / -- bit"
                     tvDacFormat.text = state.dacOutputDescription
                     tvBypassStatus.text = "Standard Android Audio Mixer (YouTube & Apps Mix Freely)"
                 } else {
                     tvBitPerfectBadge.text = getString(R.string.bit_perfect_badge)
-                    tvSourceFormat.text = state.metadata?.let { "${it.sampleRate / 1000.0} kHz / ${it.bitsPerSample}-bit" } ?: "-- kHz / -- bit"
+                    tvSourceFormat.text = meta?.let { String.format(Locale.US, "%.1f kHz / %d-bit", it.sampleRate / 1000.0, it.bitsPerSample) } ?: "-- kHz / -- bit"
                     tvDacFormat.text = state.dacOutputDescription
                     if (!usbReceiver.isReleasedToAndroid) {
                         tvBypassStatus.text = "Direct USB Hardware Stream"
@@ -1252,8 +1304,8 @@ class MainActivity : AppCompatActivity(), UsbDacListener, CallAudioListener {
                 }
 
                 // Update Live Hardware Oscillator Telemetry HUD
-                if (state.status == PlayerStatus.PLAYING && player.isExclusiveMode) {
-                    val telem = player.getTelemetry()
+                if (state.status == PlayerStatus.PLAYING && player.isExclusiveMode && state.isBitPerfectLocked) {
+                    val telem = withContext(Dispatchers.IO) { player.getTelemetry() }
                     if (telem != null && telem.actualFrequencyHz > 0.0) {
                         tvLiveFreq.text = String.format(Locale.US, "%,.2f Hz", telem.actualFrequencyHz)
                         tvLivePpm.text = String.format(Locale.US, "%+.1f PPM", telem.driftPpm)
@@ -1266,19 +1318,28 @@ class MainActivity : AppCompatActivity(), UsbDacListener, CallAudioListener {
                         }
 
                         tvLiveSyncStatus.text = if (telem.hasFeedback) {
-                            "• EP 0x09 Feedback Locked (${telem.feedbackUpdates} syn)"
+                            "• Feedback Locked (${telem.feedbackUpdates} syn)"
                         } else {
                             "• Host Master Clock"
                         }
 
-                        val bufferMs = when (telem.activeUrbs.toInt()) {
-                            4 -> "4ms"
-                            16 -> "64ms"
-                            else -> "16ms"
+                        val isHighSpeed = usbReceiver.getConnectedDac()?.capabilities?.isHighSpeed ?: true
+                        val bufferMs = if (isHighSpeed) {
+                            when (telem.activeUrbs.toInt()) {
+                                4 -> "4ms"
+                                16 -> "64ms"
+                                else -> "16ms"
+                            }
+                        } else {
+                            when (telem.activeUrbs.toInt()) {
+                                4 -> "32ms"
+                                16 -> "128ms"
+                                else -> "64ms"
+                            }
                         }
                         tvLiveBusStats.text = "${telem.underrunCount} Underruns  •  $bufferMs Pipeline  •  ${telem.totalFramesStreamed} Frames"
                     } else {
-                        tvLiveFreq.text = state.metadata?.let { String.format(Locale.US, "%,.2f Hz", it.sampleRate.toDouble()) } ?: "-- Hz"
+                        tvLiveFreq.text = meta?.let { String.format(Locale.US, "%,.2f Hz", it.sampleRate.toDouble()) } ?: "-- Hz"
                         tvLivePpm.text = "±0.0 PPM"
                         tvLivePpm.setTextColor(getColor(R.color.accent_green))
                         tvLiveSyncStatus.text = "• Hardware Clock Active"
@@ -1293,82 +1354,104 @@ class MainActivity : AppCompatActivity(), UsbDacListener, CallAudioListener {
                 }
 
                 // Update Track Info
-                state.metadata?.let { meta ->
-                    tvTrackTitle.text = meta.title.ifEmpty { "${meta.formatDescription} Track" }
-                    tvTrackArtist.text = if (meta.artist.isNotEmpty()) {
-                        "${meta.artist} • ${meta.album}"
+                meta?.let { m ->
+                    tvTrackTitle.text = m.title.ifEmpty { "${m.formatDescription} Track" }
+                    tvTrackArtist.text = if (m.artist.isNotEmpty()) {
+                        "${m.artist} • ${m.album}"
                     } else {
-                        meta.formatDescription
+                        m.formatDescription
                     }
 
-                    val totalSec = meta.durationSeconds.toLong()
-                    val currSec = (meta.durationSeconds * (state.currentFrame.toDouble() / (meta.totalFrames.coerceAtLeast(1)))).toLong()
-
-                    tvCurrentTime.text = formatTime(currSec)
+                    val totalSec = m.durationSeconds.toLong()
                     tvTotalTime.text = formatTime(totalSec)
 
-                    if (meta.totalFrames > 0) {
-                        val progress = ((state.currentFrame.toDouble() / meta.totalFrames) * 1000).toInt()
-                        seekBarProgress.progress = progress
+                    if (!isUserDraggingSeekBar) {
+                        val currSec = (m.durationSeconds * (state.currentFrame.toDouble() / (m.totalFrames.coerceAtLeast(1)))).toLong()
+                        tvCurrentTime.text = formatTime(currSec)
+                        if (m.totalFrames > 0) {
+                            val progress = ((state.currentFrame.toDouble() / m.totalFrames) * 1000).toInt().coerceIn(0, 1000)
+                            seekBarProgress.progress = progress
+                        }
                     }
                 }
 
-                // Error message
                 tvStatusMessage.text = state.errorMessage ?: ""
             }
         }
     }
 
     private fun formatTime(seconds: Long): String {
-        val m = seconds / 60
-        val s = seconds % 60
+        val safeSec = seconds.coerceAtLeast(0L)
+        val m = safeSec / 60
+        val s = safeSec % 60
         return String.format(Locale.US, "%02d:%02d", m, s)
     }
 
     override fun onDacAttached(device: UsbDacDevice) {
-        runOnUiThread {
-            viewDacIndicator.setBackgroundResource(R.drawable.indicator_dot_green)
-            tvDacName.text = device.deviceName
-            player.attachDac(device)
-            val cap = device.capabilities
-            if (cap != null) {
-                val maxRate = cap.supportedRates.maxOrNull()?.let { "${it / 1000} kHz" } ?: ""
-                val speed = if (cap.isHighSpeed) "High-Speed 480M" else "Full-Speed 12M"
-                tvDacDetails.text = "${device.manufacturerName} • ${cap.bitResolution}-bit $maxRate • $speed"
-            } else {
-                tvDacDetails.text = "${device.manufacturerName} • ${device.hexId}"
+        lifecycleScope.launch(Dispatchers.IO) {
+            val attachedHere = usbTransitionMutex.withLock {
+                if (usbReceiver.getConnectedDac() !== device) return@withLock false
+                if (lastAttachedDac === device && usbDriver.isDeviceOpen()) {
+                    false
+                } else {
+                    player.attachDac(device)
+                    lastAttachedDac = device
+                    true
+                }
             }
-            updateUsbExclusiveUi(isExclusive = true)
-            restoreVolumeStateToPlayer()
-            if (isHardwareVolumeMode) {
-                applyVolume(currentHwVolumeStep)
-            } else {
-                applyVolume(currentSwVolumePercent)
+            withContext(Dispatchers.Main) {
+                if (isFinishing || isDestroyed) return@withContext
+                if (usbReceiver.getConnectedDac() !== device) return@withContext
+                viewDacIndicator.setBackgroundResource(R.drawable.indicator_dot_green)
+                tvDacName.text = device.deviceName
+                val cap = device.capabilities
+                if (cap != null) {
+                    val maxRate = cap.supportedRates.maxOrNull()?.let { "${it / 1000} kHz" } ?: ""
+                    val speed = if (cap.isHighSpeed) "High-Speed 480M" else "Full-Speed 12M"
+                    tvDacDetails.text = "${device.manufacturerName} • ${cap.bitResolution}-bit $maxRate • $speed"
+                } else {
+                    tvDacDetails.text = "${device.manufacturerName} • ${device.hexId}"
+                }
+                if (attachedHere) {
+                    updateUsbExclusiveUi(isExclusive = player.isExclusiveMode)
+                    restoreVolumeStateToPlayer()
+                    val activeStep = if (isHardwareVolumeMode) currentHwVolumeStep else currentSwVolumePercent
+                    applyVolume(activeStep, savePref = false, setPlayer = false, targetIsHw = isHardwareVolumeMode)
+                    Toast.makeText(this@MainActivity, "Bit-Perfect DAC Connected: ${device.deviceName}", Toast.LENGTH_SHORT).show()
+                }
             }
-            Toast.makeText(this, "Bit-Perfect DAC Connected: ${device.deviceName}", Toast.LENGTH_SHORT).show()
         }
     }
 
     override fun onDacDetached(device: UsbDacDevice) {
-        runOnUiThread {
-            viewDacIndicator.setBackgroundResource(R.drawable.indicator_dot_grey)
-            tvDacName.text = getString(R.string.no_dac_connected)
-            tvDacDetails.text = getString(R.string.connect_dac_prompt)
-            tvUsbExclusiveStatus.text = "No DAC Connected"
-            tvUsbExclusiveStatus.setTextColor(getColor(R.color.text_muted))
-            btnToggleUsbExclusive.text = "SCAN FOR DAC"
-            btnToggleUsbExclusive.backgroundTintList = ColorStateList.valueOf(getColor(R.color.accent_cyan))
-            btnToggleUsbExclusive.setTextColor(getColor(R.color.bg_dark))
-            btnToggleUsbExclusive.isEnabled = true
-            tvBypassStatus.text = "Connect USB DAC via OTG to enable bit-perfect stream"
-            player.detachDac()
-            Toast.makeText(this, "DAC Disconnected", Toast.LENGTH_SHORT).show()
+        lifecycleScope.launch(Dispatchers.IO) {
+            usbTransitionMutex.withLock {
+                if (lastAttachedDac === device) {
+                    lastAttachedDac = null
+                }
+                player.detachDacAndWait()
+            }
+            withContext(Dispatchers.Main) {
+                if (isFinishing || isDestroyed) return@withContext
+                if (usbReceiver.getConnectedDac() != null) return@withContext
+                viewDacIndicator.setBackgroundResource(R.drawable.indicator_dot_grey)
+                tvDacName.text = getString(R.string.no_dac_connected)
+                tvDacDetails.text = getString(R.string.connect_dac_prompt)
+                tvUsbExclusiveStatus.text = "No DAC Connected"
+                tvUsbExclusiveStatus.setTextColor(getColor(R.color.text_muted))
+                btnToggleUsbExclusive.text = "SCAN FOR DAC"
+                btnToggleUsbExclusive.backgroundTintList = ColorStateList.valueOf(getColor(R.color.accent_cyan))
+                btnToggleUsbExclusive.setTextColor(getColor(R.color.bg_dark))
+                btnToggleUsbExclusive.isEnabled = true
+                tvBypassStatus.text = "Connect USB DAC via OTG to enable bit-perfect stream"
+                Toast.makeText(this@MainActivity, "DAC Disconnected", Toast.LENGTH_SHORT).show()
+            }
         }
     }
 
     override fun onPermissionDenied(device: UsbDevice) {
         runOnUiThread {
-            Toast.makeText(this, "USB DAC permission denied for ${device.productName}", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, "USB DAC permission denied for ${safeUsbName(device)}", Toast.LENGTH_LONG).show()
         }
     }
 
@@ -1381,9 +1464,6 @@ class MainActivity : AppCompatActivity(), UsbDacListener, CallAudioListener {
     private fun releaseForExternalAudio(source: String, isCall: Boolean, isRinging: Boolean = false) {
         if (!player.isExclusiveMode) return
         runOnUiThread {
-            // 1. Instantly release USB endpoints back to Linux kernel in <2ms BEFORE doing any UI or coroutines!
-            player.fastReleaseToKernel()
-
             val isPlaying = (player.playbackState.value.status == PlayerStatus.PLAYING)
             if (isCall) {
                 if (isPlaying) wasPlayingBeforeCall = true
@@ -1391,7 +1471,6 @@ class MainActivity : AppCompatActivity(), UsbDacListener, CallAudioListener {
                 if (isPlaying) wasPlayingBeforeMedia = true
             }
 
-            // Unconditionally abandon audio focus so external app gets audio output
             callAudioHandler.abandonAudioFocus()
 
             val callDesc = if (isRinging) "Incoming Ringing" else "Call Active"
@@ -1402,9 +1481,13 @@ class MainActivity : AppCompatActivity(), UsbDacListener, CallAudioListener {
             tvUsbExclusiveStatus.setTextColor(getColor(R.color.accent_gold))
 
             lifecycleScope.launch(Dispatchers.IO) {
-                callAudioHandler.refreshSystemAudioRouting()
-                player.pauseAndReleaseUsbToAndroid()
-                usbReceiver.markReleasedToAndroid(isManual = false)
+                player.fastReleaseToKernel()
+                usbTransitionMutex.withLock {
+                    player.pauseAndReleaseUsbToAndroid()
+                    usbReceiver.releaseExclusiveControl(isManual = false, beforeClose = {})
+                    lastAttachedDac = null
+                    callAudioHandler.refreshSystemAudioRouting()
+                }
             }
         }
     }
@@ -1415,30 +1498,39 @@ class MainActivity : AppCompatActivity(), UsbDacListener, CallAudioListener {
 
     override fun onCallEnded() {
         if (!player.isExclusiveMode) return
+        if (usbReceiver.isManuallyReleased) {
+            wasPlayingBeforeCall = false
+            return
+        }
         runOnUiThread {
             val shouldResume = callAudioHandler.autoResumeEnabled && wasPlayingBeforeCall
             wasPlayingBeforeCall = false
-            if (shouldResume) player.takeExclusiveControl()
-            val msg = if (shouldResume) "📞 Call ended: Re-acquiring USB & auto-resuming FLAC..." else "📞 Call ended: Re-acquiring exclusive USB control..."
+            val msg = if (shouldResume) "📞 Call ended: Re-acquiring USB & auto-resuming playback..." else "📞 Call ended: Re-acquiring exclusive USB control..."
             Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
             lifecycleScope.launch(Dispatchers.IO) {
-                val success = usbReceiver.reacquireExclusiveControl()
-                val dac = usbReceiver.getConnectedDac()
-                if (success && dac != null) {
-                    player.attachDac(dac)
+                val pair = usbTransitionMutex.withLock {
+                    if (usbReceiver.isManuallyReleased) return@withLock Pair(false, null)
+                    if (shouldResume) player.takeExclusiveControl()
+                    val success = usbReceiver.reacquireExclusiveControl()
+                    val dac = usbReceiver.getConnectedDac()
+                    if (success && dac != null && (lastAttachedDac !== dac || !usbDriver.isDeviceOpen())) {
+                        player.attachDac(dac)
+                        lastAttachedDac = dac
+                    }
+                    Pair(success, dac)
+                }
+                if (pair.first && pair.second != null) {
                     withContext(Dispatchers.Main) {
+                        if (isFinishing || isDestroyed) return@withContext
                         updateUsbExclusiveUi(isExclusive = true)
+                        restoreVolumeStateToPlayer()
                         if (shouldResume) {
                             callAudioHandler.suppressExternalDetection(1500L)
                             callAudioHandler.resetMediaActive()
                             callAudioHandler.requestAudioFocus()
                             Toast.makeText(this@MainActivity, "Bit-perfect playback resumed", Toast.LENGTH_SHORT).show()
-                        } else {
-                            restoreVolumeStateToPlayer()
+                            player.play()
                         }
-                    }
-                    if (shouldResume) {
-                        player.play()
                     }
                 }
             }
@@ -1454,10 +1546,10 @@ class MainActivity : AppCompatActivity(), UsbDacListener, CallAudioListener {
         isActivityInForeground = true
         if (::usbReceiver.isInitialized) {
             usbReceiver.startPolling()
-            // Only scan if DAC is not intentionally released to Android (e.g. YouTube using it).
-            // If the user wants BitPerfect to reclaim the DAC, they press Play.
-            if (usbReceiver.getConnectedDac() == null && !usbReceiver.isReleasedToAndroid) {
-                usbReceiver.scanForConnectedAudioDevices()
+            if (usbReceiver.getConnectedDac() == null && !usbReceiver.isReleasedToAndroid && !usbReceiver.isManuallyReleased) {
+                lifecycleScope.launch(Dispatchers.IO) {
+                    usbReceiver.scanForConnectedAudioDevices()
+                }
             }
         }
     }
@@ -1466,7 +1558,6 @@ class MainActivity : AppCompatActivity(), UsbDacListener, CallAudioListener {
         super.onPause()
         isActivityInForeground = false
         savePlaybackPosition()
-        // User is leaving the app — clear suppression so YouTube/Spotify can reclaim audio immediately
         callAudioHandler.clearPiidSuppression()
         if (::usbReceiver.isInitialized) {
             usbReceiver.stopPolling()
@@ -1478,10 +1569,6 @@ class MainActivity : AppCompatActivity(), UsbDacListener, CallAudioListener {
         isActivityInForeground = false
         savePlaybackPosition()
         val state = player.playbackState.value
-        // Don't auto-release if we're already handling an external media/call release.
-        // releaseForExternalAudio() already queued the release on an IO coroutine;
-        // calling releaseUsbToAndroid() here again would race with that and destroy
-        // the wasPlayingBefore* flags we need for auto-resume.
         val externalReleaseInProgress = wasPlayingBeforeMedia || wasPlayingBeforeCall
         if (player.isExclusiveMode && state.status != PlayerStatus.PLAYING && !usbReceiver.isReleasedToAndroid && !externalReleaseInProgress) {
             Log.i("BitPerfectDriver", "MainActivity onStop: App hidden and not playing; auto-releasing DAC to Android")
@@ -1491,28 +1578,39 @@ class MainActivity : AppCompatActivity(), UsbDacListener, CallAudioListener {
 
     override fun onExternalMediaEnded() {
         if (!player.isExclusiveMode) return
+        if (usbReceiver.isManuallyReleased) {
+            wasPlayingBeforeMedia = false
+            return
+        }
         runOnUiThread {
             val shouldResume = callAudioHandler.autoResumeEnabled && wasPlayingBeforeMedia
             wasPlayingBeforeMedia = false
             if (shouldResume) {
-                Log.i("BitPerfectDriver", "External media ended and auto-resume is ENABLED. Re-acquiring USB exclusive control and resuming FLAC playback...")
-                Toast.makeText(this, "▶️ Media ended: Re-acquiring USB DAC & auto-resuming FLAC...", Toast.LENGTH_SHORT).show()
-                // Set suppression NOW, before the coroutine, so YouTube can't re-steal
-                // the DAC during the ~200ms reacquire window
+                Log.i("BitPerfectDriver", "External media ended and auto-resume is ENABLED. Re-acquiring USB exclusive control and resuming playback...")
+                Toast.makeText(this, "▶️ Media ended: Re-acquiring USB DAC & auto-resuming playback...", Toast.LENGTH_SHORT).show()
                 callAudioHandler.suppressExternalDetection(1500L)
                 callAudioHandler.suppressLastReleasedPiid(callAudioHandler.getLastReleasedPiid(), 3000L)
                 lifecycleScope.launch(Dispatchers.IO) {
-                    val success = usbReceiver.reacquireExclusiveControl()
-                    val dac = usbReceiver.getConnectedDac()
-                    if (success && dac != null) {
-                        player.attachDac(dac)
+                    val pair = usbTransitionMutex.withLock {
+                        if (usbReceiver.isManuallyReleased) return@withLock Pair(false, null)
+                        val success = usbReceiver.reacquireExclusiveControl()
+                        val dac = usbReceiver.getConnectedDac()
+                        if (success && dac != null && (lastAttachedDac !== dac || !usbDriver.isDeviceOpen())) {
+                            player.attachDac(dac)
+                            lastAttachedDac = dac
+                        }
+                        Pair(success, dac)
+                    }
+                    if (pair.first && pair.second != null) {
                         withContext(Dispatchers.Main) {
+                            if (isFinishing || isDestroyed) return@withContext
                             updateUsbExclusiveUi(isExclusive = true)
+                            restoreVolumeStateToPlayer()
                             callAudioHandler.resetMediaActive()
                             callAudioHandler.requestAudioFocus()
                             Toast.makeText(this@MainActivity, "Bit-perfect playback resumed", Toast.LENGTH_SHORT).show()
+                            player.play()
                         }
-                        player.play()
                     }
                 }
             } else {
@@ -1522,18 +1620,33 @@ class MainActivity : AppCompatActivity(), UsbDacListener, CallAudioListener {
     }
 
     override fun onDestroy() {
-
         super.onDestroy()
         savePlaybackPosition()
-        try {
-            unregisterReceiver(callSimReceiver)
-        } catch (e: Exception) {}
+        if (isSimReceiverRegistered) {
+            try {
+                unregisterReceiver(callSimReceiver)
+            } catch (_: Exception) {
+            }
+            isSimReceiverRegistered = false
+        }
         callAudioHandler.release()
         usbReceiver.unregister()
+        playbackService?.let { svc ->
+            svc.onPauseRequested = null
+            svc.onPlayRequested = null
+            svc.onNextRequested = null
+            svc.onPreviousRequested = null
+            svc.onSeekRequested = null
+            if (svc.player === player) {
+                svc.player = null
+            }
+        }
+        playbackService = null
         if (isBound) {
             unbindService(serviceConnection)
             isBound = false
         }
+        player.onVolumeChanged = null
         player.release()
     }
 }

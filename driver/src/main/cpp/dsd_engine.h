@@ -17,10 +17,10 @@ typedef enum {
 
 typedef struct {
     dsd_format_type_t format_type;
-    uint32_t          dsd_sample_rate;    /* 2822400 (DSD64), 5644800 (DSD128) */
-    uint32_t          pcm_target_rate;    /* 176400 (DSD64), 352800 (DSD128) */
+    uint32_t          dsd_sample_rate;    /* 2822400 (DSD64), 5644800 (DSD128), 11289600 (DSD256) */
+    uint32_t          pcm_target_rate;    /* dsd_sample_rate / 16 (176400 / 352800 / 705600) */
     uint8_t           channels;           /* 2 (Stereo) */
-    uint64_t          total_dop_frames;   /* Total PCM frames in DoP stream */
+    uint64_t          total_dop_frames;   /* Total PCM/DoP frames (16 DSD bits per frame) */
     uint64_t          current_dop_frame;  /* Current frame position */
     char              title[256];
     char              artist[256];
@@ -33,11 +33,17 @@ dsd_engine_t* dsd_engine_create(void);
 int dsd_engine_open_file(dsd_engine_t *engine, const char *path);
 int dsd_engine_open_fd(dsd_engine_t *engine, int fd);
 int dsd_engine_get_info(const dsd_engine_t *engine, dsd_file_info_t *out_info);
+/**
+ * Configures the target DAC subslot width and bit resolution for DSD output.
+ * - dac_subslot_size == 0 defaults to 4 bytes (32-bit left-justified subslot).
+ * - dac_subslot_size == 3 or 4 selects 24-bit packed or 32-bit left-justified output.
+ * - Other values (e.g., 2-byte 16-bit) are rejected and cause reads to return 0 frames.
+ */
 void dsd_engine_set_dac_format(dsd_engine_t *engine, uint8_t dac_subslot_size, uint8_t dac_bit_depth);
 
 typedef enum {
-    DSD_OUTPUT_DOP = 0, /* Bit-perfect DoP 1.1 framing (176.4/352.8 kHz 24-bit) */
-    DSD_OUTPUT_PCM = 1  /* Real-time multi-stage FIR decimation to 24-bit 88.2 kHz PCM */
+    DSD_OUTPUT_DOP = 0, /* Bit-perfect DoP 1.1 framing (176.4/352.8/705.6 kHz 24-bit) */
+    DSD_OUTPUT_PCM = 1  /* Overlapping 256-tap Blackman-FIR 16:1 decimation to 24-bit PCM (dsd_rate / 16) */
 } dsd_output_mode_t;
 
 void dsd_engine_set_output_mode(dsd_engine_t *engine, dsd_output_mode_t mode);

@@ -11,12 +11,17 @@ add_library(usb_audio_driver SHARED
     uac_streamer.c
     flac_engine.c
     wav_engine.c
+    aiff_engine.c
     dsd_engine.c
     resampler.c
     crossfeed.c
+    equalizer.c
+    convolver.c
     audio_ring_buffer.c
     jni_bridge.c
 )
+
+target_compile_definitions(usb_audio_driver PRIVATE _FILE_OFFSET_BITS=64)
 
 find_library(log-lib log)
 
