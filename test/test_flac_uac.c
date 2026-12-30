@@ -132,7 +132,7 @@ static void wr_be32(uint8_t *p, uint32_t v);
 static int make_verbatim_flac_fd(uint32_t rate, const int32_t *samples_l, const int32_t *samples_r,
                                  size_t block_size, size_t num_frames_blocks) {
     size_t total_samples = block_size * num_frames_blocks;
-    size_t frame_bytes = 6 + 2 * (1 + block_size * 3) + 2;
+    size_t frame_bytes = 7 + 2 * (1 + block_size * 3) + 2;
     size_t cap = 4 + 4 + 34 + num_frames_blocks * frame_bytes;
     uint8_t *buf = (uint8_t*)calloc(1, cap);
     if (!buf) return -1;

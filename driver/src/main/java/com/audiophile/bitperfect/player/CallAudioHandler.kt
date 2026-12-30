@@ -356,8 +356,9 @@ class CallAudioHandler(
             val cb = object : AudioManager.AudioPlaybackCallback() {
                 override fun onPlaybackConfigChanged(configs: List<AudioPlaybackConfiguration>?) {
                     super.onPlaybackConfigChanged(configs)
-                    if (!autoReleaseMediaEnabled || isCallActive.get()) return
+                    if (BitPerfectService.isCarModeActive || !autoReleaseMediaEnabled || isCallActive.get()) return
                     if (isManuallyReleased?.invoke() == true) return
+                    if (isHoldingDac?.invoke() != true && isPlayerPlaying?.invoke() != true && !isMediaActive) return
 
                     // 1. Identify all currently started external media players
                     val startedExternalConfigs = configs?.filter { isExternalMediaPlaying(it) } ?: emptyList()
@@ -627,8 +628,8 @@ class CallAudioHandler(
     }
 
     private fun refreshSystemAudioRoutingInternal() {
-        if (isReleased || checkCurrentCallState() || isCallActive.get()) {
-            Log.i(TAG, "refreshSystemAudioRouting: skipped while call audio mode (${audioManager.mode}) is active or released")
+        if (isReleased || BitPerfectService.isCarModeActive || checkCurrentCallState() || isCallActive.get()) {
+            Log.i(TAG, "refreshSystemAudioRouting: skipped while call audio mode (${audioManager.mode}), car mode, or released")
             return
         }
         if (!routingRefreshInFlight.compareAndSet(false, true)) return

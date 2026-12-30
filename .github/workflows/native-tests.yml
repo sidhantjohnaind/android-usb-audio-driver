@@ -1,0 +1,32 @@
+name: Native DSP & UAC Tests
+
+on:
+  push:
+    branches: [ master, main ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ master, main ]
+
+jobs:
+  ctest-sanitizers:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout driver
+        uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake gcc g++
+
+      - name: Configure, Build & Run C Tests (Debug + ASan/UBSan)
+        run: |
+          cmake -S test -B test/build-asan -DCMAKE_BUILD_TYPE=Debug -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra"
+          cmake --build test/build-asan --parallel
+          ctest --test-dir test/build-asan --output-on-failure || ./test/build-asan/test_flac_uac
+
+      - name: Configure, Build & Run C Tests (Release)
+        run: |
+          cmake -S test -B test/build-rel -DCMAKE_BUILD_TYPE=Release
+          cmake --build test/build-rel --parallel
+          ctest --test-dir test/build-rel --output-on-failure || ./test/build-rel/test_flac_uac

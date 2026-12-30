@@ -19,6 +19,7 @@ import android.media.AudioTrack
 import android.media.VolumeProvider
 import android.media.session.MediaSession
 import android.media.session.PlaybackState
+import android.net.wifi.WifiManager
 import android.os.Binder
 import android.os.Build
 import android.os.IBinder
@@ -43,6 +44,19 @@ class BitPerfectService : Service() {
         const val ACTION_ADJUST_VOLUME = "com.audiophile.bitperfect.ADJUST_VOLUME"
         private const val MAX_ARTWORK_DIM_PX = 512
         private const val POSITION_DRIFT_THRESHOLD_MS = 750L
+        private const val WAKELOCK_TIMEOUT_MS = 2 * 60 * 60 * 1000L
+
+        @Volatile
+        var activeInstance: BitPerfectService? = null
+
+        @Volatile
+        var externalMediaSessionToken: MediaSession.Token? = null
+
+        @Volatile
+        var isCarModeActive: Boolean = false
+
+        @Volatile
+        var fallbackMetadataProvider: (() -> Triple<String, String, String>?)? = null
     }
 
     private val binder = LocalBinder()
@@ -62,10 +76,27 @@ class BitPerfectService : Service() {
     var onPreviousRequested: (() -> Unit)? = null
     @Volatile
     var onSeekRequested: ((posMs: Long) -> Unit)? = null
+    @Volatile
+    var onStopRequested: (() -> Unit)? = null
+
+    data class RemoteMediaState(
+        val title: String,
+        val artist: String,
+        val album: String,
+        val formatDesc: String,
+        val subText: String,
+        val durationMs: Long,
+        val positionMs: Long,
+        val isPlaying: Boolean
+    )
+
+    @Volatile
+    private var remoteMediaState: RemoteMediaState? = null
 
     private var mediaSession: MediaSession? = null
     private var volumeProvider: VolumeProvider? = null
     private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
     private var dummyAudioTrack: AudioTrack? = null
     @Volatile
     private var isForegroundActive: Boolean = false
@@ -148,6 +179,7 @@ class BitPerfectService : Service() {
 
     private val volumeReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
+            if (isCarModeActive) return
             if (intent?.action == "android.media.VOLUME_CHANGED_ACTION") {
                 val streamType = intent.getIntExtra("android.media.EXTRA_VOLUME_STREAM_TYPE", -1)
                 if (streamType == AudioManager.STREAM_MUSIC) {
@@ -222,11 +254,46 @@ class BitPerfectService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        activeInstance = this
         createNotificationChannel()
         initMediaSession()
         val filter = IntentFilter("android.media.VOLUME_CHANGED_ACTION")
         // VOLUME_CHANGED_ACTION is a protected system broadcast; RECEIVER_EXPORTED ensures reliable delivery on API 34.
         ContextCompat.registerReceiver(this, volumeReceiver, filter, ContextCompat.RECEIVER_EXPORTED)
+    }
+
+    /**
+     * Synchronizes notification MediaStyle and disables the fallback BitPerfectSession
+     * whenever the app's authoritative MediaBrowserService session token is published.
+     * Prevents dual competing active MediaSessions on Android Auto / Bluetooth AVRCP.
+     */
+    fun onExternalSessionTokenChanged() {
+        val extToken = externalMediaSessionToken
+        val internal = mediaSession
+        if (extToken != null) {
+            try {
+                internal?.isActive = false
+            } catch (_: Exception) {
+            }
+            if (isForegroundActive) {
+                try {
+                    val notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                    val remote = remoteMediaState
+                    if (remote != null) {
+                        notificationManager.notify(NOTIFICATION_ID, buildNotification(null, remote.isPlaying, remote))
+                    } else {
+                        val st = player?.playbackState?.value
+                        notificationManager.notify(NOTIFICATION_ID, buildNotification(st?.metadata, st?.status == PlayerStatus.PLAYING, null))
+                    }
+                } catch (_: Exception) {
+                }
+            }
+            android.util.Log.i("BitPerfectDriver", "BitPerfectService: yielded MediaSession to external authoritative session")
+        } else if (internal != null && !internal.isActive) {
+            val playing = (remoteMediaState?.isPlaying == true) ||
+                (player?.playbackState?.value?.status == PlayerStatus.PLAYING)
+            internal.isActive = playing
+        }
     }
 
     private fun buildOpenAppPendingIntent(): PendingIntent? {
@@ -286,7 +353,7 @@ class BitPerfectService : Service() {
                         onSeekRequested?.invoke(pos)
                     }
                 })
-                isActive = true
+                isActive = (externalMediaSessionToken == null)
             }
             updateVolumeRouting()
         } catch (e: Exception) {
@@ -359,8 +426,19 @@ class BitPerfectService : Service() {
     }
 
     private fun stopPlaybackAndReleaseResources() {
-        player?.stop()
+        val stopCb = onStopRequested
+        if (remoteMediaState != null || stopCb != null) {
+            remoteMediaState = null
+            if (stopCb != null) {
+                stopCb.invoke()
+            } else {
+                player?.stop()
+            }
+        } else {
+            player?.stop()
+        }
         releaseWakeLock()
+        releaseWifiLock()
         releaseDummyAudioTrack()
         restoreOriginalSystemVolume()
         updatePlaybackState(isPlaying = false, forceState = PlaybackState.STATE_STOPPED)
@@ -394,9 +472,38 @@ class BitPerfectService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         // Promptly enter foreground if started via startForegroundService() / notification actions.
         if (intent != null && !isForegroundActive) {
+            val remote = remoteMediaState
             val state = player?.playbackState?.value
-            val isPlaying = state?.status == PlayerStatus.PLAYING
-            startForegroundCompat(buildNotification(state?.metadata, isPlaying))
+            val isPlaying = remote?.isPlaying ?: (state?.status == PlayerStatus.PLAYING)
+            if (remote != null) {
+                startForegroundCompat(buildNotification(null, isPlaying, remote))
+            } else if (state?.metadata != null) {
+                startForegroundCompat(buildNotification(state.metadata, isPlaying))
+            } else {
+                val fallback = fallbackMetadataProvider?.invoke()
+                val synthRemote = fallback?.let { (t, a, f) ->
+                    RemoteMediaState(
+                        title = t.ifBlank { "Resonance" },
+                        artist = a.ifBlank { "Lossless Audio" },
+                        album = "",
+                        formatDesc = f.ifBlank { "Ready" },
+                        subText = "RESONANCE AUDIO",
+                        durationMs = 0L,
+                        positionMs = 0L,
+                        isPlaying = false
+                    )
+                }
+                startForegroundCompat(buildNotification(null, false, synthRemote))
+                // If system restarted the service with no active track/action, clean up immediately instead of sticking blank.
+                if (intent.action == null && synthRemote == null && player == null) {
+                    isForegroundActive = false
+                    try {
+                        stopForeground(STOP_FOREGROUND_REMOVE)
+                    } catch (_: Exception) {}
+                    stopSelf(startId)
+                    return START_NOT_STICKY
+                }
+            }
         }
 
         when (intent?.action) {
@@ -422,7 +529,8 @@ class BitPerfectService : Service() {
                         KeyEvent.KEYCODE_MEDIA_PLAY -> onPlayRequested?.invoke() ?: player?.resume()
                         KeyEvent.KEYCODE_MEDIA_PAUSE -> onPauseRequested?.invoke() ?: player?.pause()
                         KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, KeyEvent.KEYCODE_HEADSETHOOK -> {
-                            val playing = player?.playbackState?.value?.status == PlayerStatus.PLAYING
+                            val playing = remoteMediaState?.isPlaying
+                                ?: (player?.playbackState?.value?.status == PlayerStatus.PLAYING)
                             if (playing) onPauseRequested?.invoke() ?: player?.pause()
                             else onPlayRequested?.invoke() ?: player?.resume()
                         }
@@ -457,6 +565,19 @@ class BitPerfectService : Service() {
 
     fun setArtwork(bitmap: Bitmap?) {
         currentArtwork = scaleArtworkForIpc(bitmap)
+        val remote = remoteMediaState
+        if (remote != null) {
+            updateMetadata(null, remoteOverride = remote)
+            if (isForegroundActive) {
+                try {
+                    val notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                    notificationManager.notify(NOTIFICATION_ID, buildNotification(null, remote.isPlaying, remote))
+                } catch (e: Exception) {
+                    android.util.Log.w("BitPerfectDriver", "setArtwork remote notify error: ${e.message}")
+                }
+            }
+            return
+        }
         val state = player?.playbackState?.value
         val isPlaying = state?.status == PlayerStatus.PLAYING
         val metadata = state?.metadata
@@ -482,11 +603,30 @@ class BitPerfectService : Service() {
     @Volatile
     private var lastMetaArtRef: Bitmap? = null
 
-    private fun updateMetadata(metadata: FlacMetadata?, force: Boolean = false) {
-        val title = metadata?.title?.ifEmpty { "Bit-Perfect DAC Playback" } ?: "Bit-Perfect DAC Playback"
-        val artist = metadata?.artist?.ifEmpty { "External USB DAC" } ?: "External USB DAC"
-        val album = metadata?.album?.ifEmpty { "Bit-Perfect Direct" } ?: "Bit-Perfect Direct"
-        val durationMs = metadata?.let { (it.durationSeconds * 1000).toLong() } ?: 0L
+    private fun updateMetadata(
+        metadata: FlacMetadata?,
+        force: Boolean = false,
+        remoteOverride: RemoteMediaState? = remoteMediaState
+    ) {
+        if (externalMediaSessionToken != null) {
+            try {
+                mediaSession?.isActive = false
+            } catch (_: Exception) {
+            }
+            return
+        }
+        val title = remoteOverride?.title?.ifBlank { "Remote Playback" }
+            ?: metadata?.title?.ifEmpty { "Bit-Perfect DAC Playback" }
+            ?: "Bit-Perfect DAC Playback"
+        val artist = remoteOverride?.artist?.ifBlank { "Network Server" }
+            ?: metadata?.artist?.ifEmpty { "External USB DAC" }
+            ?: "External USB DAC"
+        val album = remoteOverride?.album?.ifBlank { remoteOverride.subText }
+            ?: metadata?.album?.ifEmpty { "Bit-Perfect Direct" }
+            ?: "Bit-Perfect Direct"
+        val durationMs = remoteOverride?.durationMs?.coerceAtLeast(0L)
+            ?: metadata?.let { (it.durationSeconds * 1000).toLong() }
+            ?: 0L
         val art = currentArtwork?.takeIf { !it.isRecycled }
         // Skip redundant Binder IPC bitmap marshaling on play/pause toggles for the same track & art.
         if (!force && title == lastMetaTitle && artist == lastMetaArtist &&
@@ -518,20 +658,22 @@ class BitPerfectService : Service() {
     }
 
     fun startForegroundWithNotification(metadata: FlacMetadata?, isPlaying: Boolean) {
-        updateMetadata(metadata)
+        remoteMediaState = null
+        updateMetadata(metadata, remoteOverride = null)
         updatePlaybackState(isPlaying)
-        val notification = buildNotification(metadata, isPlaying)
+        val notification = buildNotification(metadata, isPlaying, null)
         startForegroundCompat(notification)
         applyPlaybackSideEffects(isPlaying)
     }
 
     fun updateNotification(metadata: FlacMetadata?, isPlaying: Boolean) {
-        updateMetadata(metadata)
+        remoteMediaState = null
+        updateMetadata(metadata, remoteOverride = null)
         updatePlaybackState(isPlaying)
         if (isForegroundActive) {
             try {
                 val notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-                notificationManager.notify(NOTIFICATION_ID, buildNotification(metadata, isPlaying))
+                notificationManager.notify(NOTIFICATION_ID, buildNotification(metadata, isPlaying, null))
             } catch (e: Exception) {
                 android.util.Log.w("BitPerfectDriver", "updateNotification notify error: ${e.message}")
             }
@@ -539,20 +681,101 @@ class BitPerfectService : Service() {
         applyPlaybackSideEffects(isPlaying)
     }
 
+    /**
+     * Posts/updates the Android media notification and MediaSession while casting or playing
+     * directly from a remote MPD server or DLNA renderer (where the local player is paused).
+     */
+    fun updateRemotePlayback(
+        title: String,
+        artist: String,
+        album: String,
+        formatDesc: String,
+        subText: String,
+        durationMs: Long,
+        positionMs: Long,
+        isPlaying: Boolean,
+        startForegroundIfNeeded: Boolean = true
+    ) {
+        val prev = remoteMediaState
+        val state = RemoteMediaState(
+            title = title.ifBlank { "Remote Playback" },
+            artist = artist.ifBlank { "Network Server" },
+            album = album.ifBlank { subText },
+            formatDesc = formatDesc.ifBlank { "Direct Stream" },
+            subText = subText.ifBlank { "REMOTE PLAYBACK" },
+            durationMs = durationMs.coerceAtLeast(0L),
+            positionMs = positionMs.coerceAtLeast(0L),
+            isPlaying = isPlaying
+        )
+        remoteMediaState = state
+        updateMetadata(null, remoteOverride = state)
+        updatePlaybackState(isPlaying)
+        val metaChanged = prev == null ||
+            prev.title != state.title ||
+            prev.artist != state.artist ||
+            prev.formatDesc != state.formatDesc ||
+            prev.subText != state.subText ||
+            prev.isPlaying != state.isPlaying
+        if (startForegroundIfNeeded && !isForegroundActive) {
+            startForegroundCompat(buildNotification(null, isPlaying, state))
+        } else if (isForegroundActive && metaChanged) {
+            try {
+                val notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                notificationManager.notify(NOTIFICATION_ID, buildNotification(null, isPlaying, state))
+            } catch (e: Exception) {
+                android.util.Log.w("BitPerfectDriver", "updateRemotePlayback notify error: ${e.message}")
+            }
+        }
+        // Keep CPU and Wi-Fi awake during remote control without hijacking phone volume or starting dummy silence.
+        updateVolumeRouting()
+        if (isPlaying) {
+            acquireWakeLock()
+            acquireWifiLock()
+            stopDummyAudioTrack()
+            restoreOriginalSystemVolume()
+        } else {
+            releaseWakeLock()
+            releaseWifiLock()
+            stopDummyAudioTrack()
+            restoreOriginalSystemVolume()
+        }
+    }
+
+    fun clearRemotePlayback(dismissIfIdle: Boolean = true) {
+        if (remoteMediaState == null) return
+        remoteMediaState = null
+        val localState = player?.playbackState?.value
+        val localPlaying = localState?.status == PlayerStatus.PLAYING
+        if (localPlaying) {
+            updateNotification(localState?.metadata, true)
+        } else if (dismissIfIdle) {
+            releaseWakeLock()
+            releaseWifiLock()
+            stopDummyAudioTrack()
+            restoreOriginalSystemVolume()
+            updatePlaybackState(isPlaying = false, forceState = PlaybackState.STATE_PAUSED)
+            if (isForegroundActive) {
+                isForegroundActive = false
+                try {
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                } catch (_: Exception) {
+                }
+            }
+        }
+    }
+
     private fun applyPlaybackSideEffects(isPlaying: Boolean) {
         val p = player
-        val isBitPerfect = p != null && p.isExclusiveMode &&
+        val isBitPerfect = !isCarModeActive && p != null && p.isExclusiveMode &&
             (p.playbackState.value.isBitPerfectLocked || p.isUsbBitPerfectActive())
         updateVolumeRouting()
         if (isPlaying && isBitPerfect) {
             acquireWakeLock()
             startDummyAudioTrack()
             setupBaselineVolume()
-        } else if (isPlaying) {
-            acquireWakeLock()
-            stopDummyAudioTrack()
-            restoreOriginalSystemVolume()
         } else {
+            // Shared / car-mode AudioTrack playback holds AudioMix via audioserver automatically;
+            // do not hold a separate long CPU WakeLock, dummy AudioTrack, or hijack system volume.
             releaseWakeLock()
             stopDummyAudioTrack()
             restoreOriginalSystemVolume()
@@ -647,13 +870,23 @@ class BitPerfectService : Service() {
 
     private fun updatePlaybackState(isPlaying: Boolean, forceState: Int? = null) {
         val session = mediaSession ?: return
+        if (externalMediaSessionToken != null) {
+            try {
+                session.isActive = false
+            } catch (_: Exception) {
+            }
+            return
+        }
+        val remote = remoteMediaState
         val p = player
         val meta = p?.playbackState?.value?.metadata
         val curFrame = p?.playbackState?.value?.currentFrame ?: 0L
-        val currentMs = if (meta != null && meta.sampleRate > 0) (curFrame * 1000L / meta.sampleRate) else 0L
+        val currentMs = remote?.positionMs
+            ?: if (meta != null && meta.sampleRate > 0) (curFrame * 1000L / meta.sampleRate) else 0L
         val stateCode = forceState ?: if (isPlaying) PlaybackState.STATE_PLAYING else PlaybackState.STATE_PAUSED
         val speed = if (stateCode == PlaybackState.STATE_PLAYING) {
-            (p?.playbackSpeed ?: 1.0f).takeIf { it.isFinite() && it > 0f } ?: 1.0f
+            if (remote != null) 1.0f
+            else (p?.playbackSpeed ?: 1.0f).takeIf { it.isFinite() && it > 0f } ?: 1.0f
         } else {
             0.0f
         }
@@ -702,11 +935,45 @@ class BitPerfectService : Service() {
                 }
             }
             if (wakeLock?.isHeld == false) {
-                wakeLock?.acquire(24 * 60 * 60 * 1000L)
-                android.util.Log.i("BitPerfectDriver", "BitPerfectService: partial wakeLock acquired for background/screen-off streaming")
+                wakeLock?.acquire(WAKELOCK_TIMEOUT_MS)
+                android.util.Log.i("BitPerfectDriver", "BitPerfectService: partial wakeLock acquired (2h bound)")
             }
         } catch (e: Exception) {
             android.util.Log.e("BitPerfectDriver", "acquireWakeLock error: ${e.message}")
+        }
+    }
+
+    private fun acquireWifiLock() {
+        try {
+            if (wifiLock == null) {
+                val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager ?: return
+                @Suppress("DEPRECATION")
+                val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                } else {
+                    WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                }
+                wifiLock = wm.createWifiLock(mode, "BitPerfect:StreamingWifiLock").apply {
+                    setReferenceCounted(false)
+                }
+            }
+            if (wifiLock?.isHeld == false) {
+                wifiLock?.acquire()
+                android.util.Log.i("BitPerfectDriver", "BitPerfectService: WifiLock acquired for remote streaming")
+            }
+        } catch (e: Exception) {
+            android.util.Log.w("BitPerfectDriver", "acquireWifiLock error: ${e.message}")
+        }
+    }
+
+    private fun releaseWifiLock() {
+        try {
+            if (wifiLock?.isHeld == true) {
+                wifiLock?.release()
+                android.util.Log.i("BitPerfectDriver", "BitPerfectService: WifiLock released")
+            }
+        } catch (e: Exception) {
+            android.util.Log.w("BitPerfectDriver", "releaseWifiLock error: ${e.message}")
         }
     }
 
@@ -721,8 +988,20 @@ class BitPerfectService : Service() {
         }
     }
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        val remotePlaying = remoteMediaState?.isPlaying == true
+        val localPlaying = player?.playbackState?.value?.status == PlayerStatus.PLAYING
+        if (!remotePlaying && !localPlaying) {
+            stopPlaybackAndReleaseResources()
+        }
+        super.onTaskRemoved(rootIntent)
+    }
+
     override fun onDestroy() {
         super.onDestroy()
+        if (activeInstance === this) {
+            activeInstance = null
+        }
         isForegroundActive = false
         try {
             unregisterReceiver(volumeReceiver)
@@ -730,8 +1009,10 @@ class BitPerfectService : Service() {
         }
         restoreOriginalSystemVolume()
         releaseWakeLock()
+        releaseWifiLock()
         releaseDummyAudioTrack()
         player = null
+        remoteMediaState = null
         currentArtwork = null
         mediaSession?.isActive = false
         mediaSession?.release()
@@ -750,7 +1031,11 @@ class BitPerfectService : Service() {
         )
     }
 
-    private fun buildNotification(metadata: FlacMetadata?, isPlaying: Boolean): Notification {
+    private fun buildNotification(
+        metadata: FlacMetadata?,
+        isPlaying: Boolean,
+        remoteOverride: RemoteMediaState? = remoteMediaState
+    ): Notification {
         val contentPendingIntent = buildOpenAppPendingIntent()
         val pausePendingIntent = buildServiceActionPendingIntent(1, ACTION_PAUSE)
         val playPendingIntent = buildServiceActionPendingIntent(2, ACTION_PLAY)
@@ -758,9 +1043,17 @@ class BitPerfectService : Service() {
         val prevPendingIntent = buildServiceActionPendingIntent(4, ACTION_PREV)
         val nextPendingIntent = buildServiceActionPendingIntent(5, ACTION_NEXT)
 
-        val title = metadata?.title?.ifEmpty { "Bit-Perfect DAC Playback" } ?: "Bit-Perfect DAC Playback"
-        val artist = metadata?.artist?.ifEmpty { "External USB DAC" } ?: "External USB DAC"
-        val formatDesc = metadata?.formatDescription ?: "Direct Hardware Stream"
+        val title = remoteOverride?.title?.ifBlank { "Remote Playback" }
+            ?: metadata?.title?.ifEmpty { "Bit-Perfect DAC Playback" }
+            ?: "Bit-Perfect DAC Playback"
+        val artist = remoteOverride?.artist?.ifBlank { "Network Server" }
+            ?: metadata?.artist?.ifEmpty { "External USB DAC" }
+            ?: "External USB DAC"
+        val formatDesc = remoteOverride?.formatDesc?.ifBlank { "Direct Stream" }
+            ?: metadata?.formatDescription
+            ?: "Direct Hardware Stream"
+        val subText = remoteOverride?.subText?.ifBlank { "REMOTE PLAYBACK" }
+            ?: "BIT-PERFECT DIRECT"
 
         val iconRes = if (isPlaying) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play
         val actionText = if (isPlaying) "Pause" else "Play"
@@ -793,7 +1086,7 @@ class BitPerfectService : Service() {
         val builder = Notification.Builder(this, CHANNEL_ID)
             .setContentTitle(title)
             .setContentText("$artist • $formatDesc")
-            .setSubText("BIT-PERFECT DIRECT")
+            .setSubText(subText)
             .setSmallIcon(customSmallIconRes ?: android.R.drawable.ic_media_play)
             .addAction(prevAction)
             .addAction(playPauseAction)
@@ -812,9 +1105,10 @@ class BitPerfectService : Service() {
             }
         }
 
-        mediaSession?.let {
+        val sessionToken = externalMediaSessionToken ?: mediaSession?.sessionToken
+        sessionToken?.let {
             builder.style = Notification.MediaStyle()
-                .setMediaSession(it.sessionToken)
+                .setMediaSession(it)
                 .setShowActionsInCompactView(0, 1, 2)
         }
 

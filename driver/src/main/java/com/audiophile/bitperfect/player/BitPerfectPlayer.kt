@@ -2,7 +2,9 @@ package com.audiophile.bitperfect.player
 
 import android.content.Context
 import android.media.AudioAttributes
+import android.media.AudioFocusRequest
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioTrack
 import android.media.MediaCodec
 import android.media.MediaExtractor
@@ -12,6 +14,7 @@ import android.media.MediaPlayer
 import android.media.audiofx.Equalizer
 import android.net.Uri
 import android.os.Build
+import android.os.Handler
 import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
@@ -129,6 +132,129 @@ class BitPerfectPlayer(private val driver: UsbAudioDriver) {
     private var decodedTempWavFile: File? = null
     @Volatile
     private var queuedTempWavFile: File? = null
+
+    private val focusLock = Any()
+    private val focusHandler = Handler(Looper.getMainLooper())
+    private var audioFocusRequest: AudioFocusRequest? = null
+    @Volatile
+    private var hasAudioFocus: Boolean = false
+    @Volatile
+    private var pausedByFocusLoss: Boolean = false
+    @Volatile
+    private var focusDuckFactor: Float = 1.0f
+
+    private val audioFocusChangeListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
+        when (focusChange) {
+            AudioManager.AUDIOFOCUS_GAIN -> {
+                synchronized(focusLock) { hasAudioFocus = true }
+                val wasDucked = focusDuckFactor < 1.0f
+                focusDuckFactor = 1.0f
+                if (wasDucked) {
+                    applySharedPlayerVolume()
+                }
+                if (pausedByFocusLoss && !isReleased) {
+                    pausedByFocusLoss = false
+                    android.util.Log.i(TAG, "BitPerfectPlayer: AUDIOFOCUS_GAIN -> resuming playback")
+                    val st = _playbackState.value.status
+                    if (st == PlayerStatus.PAUSED) {
+                        resume()
+                    } else if (st == PlayerStatus.TRACK_LOADED) {
+                        play()
+                    }
+                }
+            }
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
+                focusDuckFactor = 0.25f
+                applySharedPlayerVolume()
+                android.util.Log.i(TAG, "BitPerfectPlayer: AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> ducking to 25%")
+            }
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
+                synchronized(focusLock) { hasAudioFocus = false }
+                if (_playbackState.value.status == PlayerStatus.PLAYING) {
+                    pausedByFocusLoss = true
+                    android.util.Log.i(TAG, "BitPerfectPlayer: AUDIOFOCUS_LOSS_TRANSIENT -> pausing (will resume)")
+                    pauseInternal(keepAudioFocus = true)
+                }
+            }
+            AudioManager.AUDIOFOCUS_LOSS -> {
+                synchronized(focusLock) { hasAudioFocus = false }
+                pausedByFocusLoss = false
+                focusDuckFactor = 1.0f
+                if (_playbackState.value.status == PlayerStatus.PLAYING) {
+                    android.util.Log.i(TAG, "BitPerfectPlayer: AUDIOFOCUS_LOSS -> pausing & abandoning focus")
+                    pauseInternal(keepAudioFocus = false)
+                } else {
+                    abandonAudioFocus()
+                }
+            }
+        }
+    }
+
+    fun bindContext(context: Context) {
+        appContext = context.applicationContext
+    }
+
+    private fun ensureAudioFocus(): Int {
+        val ctx = appContext ?: return AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+        val am = ctx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+            ?: return AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+        val req: AudioFocusRequest = synchronized(focusLock) {
+            if (hasAudioFocus) {
+                focusDuckFactor = 1.0f
+                return AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+            }
+            audioFocusRequest ?: AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                        .build()
+                )
+                .setAcceptsDelayedFocusGain(true)
+                .setWillPauseWhenDucked(false)
+                .setOnAudioFocusChangeListener(audioFocusChangeListener, focusHandler)
+                .build()
+                .also { audioFocusRequest = it }
+        }
+        // Perform Binder IPC outside focusLock to avoid lock contention or deadlock with listener callbacks.
+        return try {
+            val res = am.requestAudioFocus(req)
+            synchronized(focusLock) {
+                hasAudioFocus = (res == AudioManager.AUDIOFOCUS_REQUEST_GRANTED)
+                if (hasAudioFocus) {
+                    focusDuckFactor = 1.0f
+                }
+            }
+            android.util.Log.i(TAG, "BitPerfectPlayer: requestAudioFocus result=$res")
+            res
+        } catch (e: Exception) {
+            android.util.Log.w(TAG, "BitPerfectPlayer: requestAudioFocus failed: ${e.message}")
+            AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+        }
+    }
+
+    private fun abandonAudioFocus() {
+        val ctx = appContext ?: return
+        val am = ctx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+        val req: AudioFocusRequest = synchronized(focusLock) {
+            hasAudioFocus = false
+            focusDuckFactor = 1.0f
+            audioFocusRequest ?: return
+        }
+        try {
+            am.abandonAudioFocusRequest(req)
+            android.util.Log.i(TAG, "BitPerfectPlayer: abandoned audio focus")
+        } catch (e: Exception) {
+            android.util.Log.w(TAG, "BitPerfectPlayer: abandonAudioFocus failed: ${e.message}")
+        }
+    }
+
+    fun releaseAudioFocusIfIdle() {
+        if (_playbackState.value.status != PlayerStatus.PLAYING) {
+            pausedByFocusLoss = false
+            abandonAudioFocus()
+        }
+    }
 
     fun isUsingNativeDac(): Boolean =
         isExclusiveMode && currentDac != null && isNativeStreamLoaded
@@ -565,6 +691,8 @@ class BitPerfectPlayer(private val driver: UsbAudioDriver) {
         }
 
         playbackEpoch.incrementAndGet()
+        pausedByFocusLoss = false
+        abandonAudioFocus()
         stopProgressTicker()
         releaseSharedPlayer()
 
@@ -600,6 +728,8 @@ class BitPerfectPlayer(private val driver: UsbAudioDriver) {
         }
 
         playbackEpoch.incrementAndGet()
+        pausedByFocusLoss = false
+        abandonAudioFocus()
         stopProgressTicker()
         releaseSharedPlayer()
         currentDac = null
@@ -1500,6 +1630,29 @@ class BitPerfectPlayer(private val driver: UsbAudioDriver) {
             return
         }
 
+        val focusRes = ensureAudioFocus()
+        if (focusRes == AudioManager.AUDIOFOCUS_REQUEST_DELAYED) {
+            pausedByFocusLoss = true
+            _playbackState.update { state ->
+                state.copy(
+                    status = PlayerStatus.PAUSED,
+                    errorMessage = null,
+                    dacOutputDescription = "Waiting for audio focus"
+                )
+            }
+            return
+        } else if (focusRes == AudioManager.AUDIOFOCUS_REQUEST_FAILED) {
+            pausedByFocusLoss = false
+            _playbackState.update { state ->
+                state.copy(
+                    status = PlayerStatus.PAUSED,
+                    errorMessage = "Audio focus unavailable"
+                )
+            }
+            return
+        }
+        pausedByFocusLoss = false
+
         if (!isUsingNativeDac()) {
             if (isExclusiveMode && currentDac != null && !isNativeStreamLoaded) {
                 android.util.Log.w(TAG, "Non-native track could not decode to USB PCM; releasing USB & falling back to Shared Mode")
@@ -1661,6 +1814,12 @@ class BitPerfectPlayer(private val driver: UsbAudioDriver) {
             driver.sharedPcmClose(handle)
             return false
         }
+        if (track.state != AudioTrack.STATE_INITIALIZED) {
+            android.util.Log.w(TAG, "AudioTrack failed to initialize (state=${track.state}); falling back to MediaPlayer")
+            try { track.release() } catch (_: Exception) {}
+            driver.sharedPcmClose(handle)
+            return false
+        }
 
         val initialFrame = _playbackState.value.currentFrame.coerceAtLeast(0L)
         if (initialFrame > 0L) {
@@ -1746,7 +1905,7 @@ class BitPerfectPlayer(private val driver: UsbAudioDriver) {
                     if (seekToken != sharedPcmSeekGen.get()) continue
                     if (framesRead > 0) {
                         val byteCount = framesRead * frameBytes
-                        val swVol = if (isHardwareVolume) 1.0f else currentSwVolumeFraction
+                        val swVol = (if (isHardwareVolume) 1.0f else currentSwVolumeFraction) * focusDuckFactor
                         val gainL = (if (channelBalance <= 0f) 1.0f else 1.0f - channelBalance) * swVol
                         val gainR = (if (channelBalance >= 0f) 1.0f else 1.0f + channelBalance) * swVol
                         if (gainL != 1.0f || gainR != 1.0f) {
@@ -1761,6 +1920,7 @@ class BitPerfectPlayer(private val driver: UsbAudioDriver) {
                             }
                         }
                         var off = 0
+                        var writeErrorCode = 0
                         while (off < byteCount && isActive && myGen == sharedPcmGen.get() &&
                             !sharedPcmPaused.get() && seekToken == sharedPcmSeekGen.get()
                         ) {
@@ -1770,8 +1930,29 @@ class BitPerfectPlayer(private val driver: UsbAudioDriver) {
                             } else if (written == 0) {
                                 delay(10L)
                             } else {
+                                writeErrorCode = written
                                 break
                             }
+                        }
+                        if (writeErrorCode < 0 && !sharedPcmPaused.get() &&
+                            myGen == sharedPcmGen.get() && myEpoch == playbackEpoch.get()
+                        ) {
+                            android.util.Log.e(TAG, "Shared AudioTrack.write failed with code=$writeErrorCode; stopping silent hang")
+                            sharedPcmPaused.set(true)
+                            try { track.pause() } catch (_: Exception) {}
+                            withContext(Dispatchers.Main) {
+                                if (myGen == sharedPcmGen.get() && myEpoch == playbackEpoch.get()) {
+                                    stopProgressTicker()
+                                    _playbackState.update { state ->
+                                        state.copy(
+                                            status = PlayerStatus.ERROR,
+                                            isBitPerfectLocked = false,
+                                            errorMessage = "Audio output interrupted (code $writeErrorCode)"
+                                        )
+                                    }
+                                }
+                            }
+                            break
                         }
                     } else {
                         // Natural EOF from native decoder — wait briefly for buffered AudioTrack audio to finish.
@@ -1830,7 +2011,7 @@ class BitPerfectPlayer(private val driver: UsbAudioDriver) {
                                         )
                                     }
                                 }
-                                stopInternal(resetFrame = false)
+                                stopInternal(resetFrame = false, keepAudioFocus = true)
                                 onTrackCompleted?.invoke()
                             }
                         }
@@ -2048,6 +2229,14 @@ class BitPerfectPlayer(private val driver: UsbAudioDriver) {
     }
 
     fun pause() {
+        pausedByFocusLoss = false
+        pauseInternal(keepAudioFocus = false)
+    }
+
+    private fun pauseInternal(keepAudioFocus: Boolean) {
+        if (!keepAudioFocus) {
+            abandonAudioFocus()
+        }
         val statusIsPlaying = (_playbackState.value.status == PlayerStatus.PLAYING)
         val pcmTrackActive = try {
             synchronized(sharedPlayerLock) { sharedAudioTrack != null && !sharedPcmPaused.get() }
@@ -2121,6 +2310,15 @@ class BitPerfectPlayer(private val driver: UsbAudioDriver) {
 
     fun resume() {
         if (_playbackState.value.status == PlayerStatus.PAUSED) {
+            val focusRes = ensureAudioFocus()
+            if (focusRes == AudioManager.AUDIOFOCUS_REQUEST_DELAYED) {
+                pausedByFocusLoss = true
+                return
+            } else if (focusRes == AudioManager.AUDIOFOCUS_REQUEST_FAILED) {
+                pausedByFocusLoss = false
+                return
+            }
+            pausedByFocusLoss = false
             val myEpoch = playbackEpoch.get()
             if (!isUsingNativeDac()) {
                 val track = synchronized(sharedPlayerLock) { sharedAudioTrack }
@@ -2375,7 +2573,11 @@ class BitPerfectPlayer(private val driver: UsbAudioDriver) {
         stopInternal(resetFrame = true)
     }
 
-    private fun stopInternal(resetFrame: Boolean) {
+    private fun stopInternal(resetFrame: Boolean, keepAudioFocus: Boolean = false) {
+        pausedByFocusLoss = false
+        if (!keepAudioFocus) {
+            abandonAudioFocus()
+        }
         playbackEpoch.incrementAndGet()
         stopProgressTicker()
         releaseSharedPlayer()
@@ -2476,7 +2678,7 @@ class BitPerfectPlayer(private val driver: UsbAudioDriver) {
 
     private fun applySharedPlayerVolume() {
         if (!isUsingNativeDac()) {
-            val swVol = if (isHardwareVolume) 1.0f else currentSwVolumeFraction
+            val swVol = (if (isHardwareVolume) 1.0f else currentSwVolumeFraction) * focusDuckFactor
             val l = (if (channelBalance <= 0f) 1.0f else 1.0f - channelBalance) * swVol
             val r = (if (channelBalance >= 0f) 1.0f else 1.0f + channelBalance) * swVol
             try {
@@ -2655,7 +2857,7 @@ class BitPerfectPlayer(private val driver: UsbAudioDriver) {
                         }
                         withContext(Dispatchers.Main) {
                             if (tickerEpoch == playbackEpoch.get()) {
-                                stopInternal(resetFrame = false)
+                                stopInternal(resetFrame = false, keepAudioFocus = true)
                                 onTrackCompleted?.invoke()
                             }
                         }
@@ -2673,7 +2875,7 @@ class BitPerfectPlayer(private val driver: UsbAudioDriver) {
                         }
                     }
                 }
-                delay(100)
+                delay(if (isUsingNativeDac()) 100L else 250L)
             }
         }
     }
@@ -3071,6 +3273,8 @@ class BitPerfectPlayer(private val driver: UsbAudioDriver) {
 
     fun release() {
         isReleased = true
+        pausedByFocusLoss = false
+        abandonAudioFocus()
         playbackEpoch.incrementAndGet()
         stopProgressTicker()
         releaseSharedPlayer()
