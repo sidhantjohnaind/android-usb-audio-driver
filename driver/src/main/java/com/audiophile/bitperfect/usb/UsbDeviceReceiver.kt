@@ -37,6 +37,7 @@ class UsbDeviceReceiver(
     private val usbManager = context.getSystemService(Context.USB_SERVICE) as UsbManager
     private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
     private val stateLock = Any()
+    private val closeLock = Any()
 
     @Volatile
     private var connectedDac: UsbDacDevice? = null
@@ -113,15 +114,59 @@ class UsbDeviceReceiver(
             }
     }
 
+    private fun closeDacConnection(
+        dac: UsbDacDevice,
+        beforeClose: (() -> Unit)? = null,
+        resetFdIfNoCallback: Boolean = false
+    ) {
+        synchronized(closeLock) {
+            if (beforeClose != null) {
+                try {
+                    beforeClose.invoke()
+                } catch (e: Exception) {
+                    android.util.Log.e("BitPerfectDriver", "beforeClose error: ${e.message}")
+                }
+            } else {
+                notifyBeforeDacClose(dac)
+                if (resetFdIfNoCallback) {
+                    val activeFd = dac.activeFileDescriptor
+                    if (activeFd >= 0) {
+                        try {
+                            UsbAudioDriver.resetDeviceFd(activeFd)
+                            android.util.Log.i("BitPerfectDriver", "releaseExclusiveControl: resetDeviceFd completed")
+                        } catch (e: Exception) {
+                            android.util.Log.w("BitPerfectDriver", "releaseExclusiveControl: resetDeviceFd error: ${e.message}")
+                        }
+                    }
+                }
+            }
+            try {
+                dac.connection?.close()
+            } catch (_: Exception) {}
+        }
+    }
+
     private fun detachCurrentIfMissing(reason: String) {
-        val detached: UsbDacDevice?
+        val trackedId: Int
+        val checkGen: Long
         synchronized(stateLock) {
-            val trackedId = connectedDac?.usbDevice?.deviceId
+            trackedId = connectedDac?.usbDevice?.deviceId
                 ?: currentUsbDevice?.deviceId
                 ?: lastReleasedDeviceId
                 ?: return
-            val stillPresent = usbManager.deviceList.values.any { it.deviceId == trackedId }
-            if (stillPresent) return
+            checkGen = connectionGen
+        }
+        val stillPresent = usbManager.deviceList.values.any { it.deviceId == trackedId }
+        if (stillPresent) return
+
+        val detached: UsbDacDevice?
+        synchronized(stateLock) {
+            if (connectionGen != checkGen) return
+            val currentId = connectedDac?.usbDevice?.deviceId
+                ?: currentUsbDevice?.deviceId
+                ?: lastReleasedDeviceId
+                ?: return
+            if (currentId != trackedId) return
 
             detached = connectedDac
             connectedDac = null
@@ -135,10 +180,7 @@ class UsbDeviceReceiver(
         }
         android.util.Log.i("BitPerfectDriver", reason)
         if (detached != null) {
-            notifyBeforeDacClose(detached)
-            try {
-                detached.connection?.close()
-            } catch (_: Exception) {}
+            closeDacConnection(detached)
             notifyDacDetached(detached)
         }
     }
@@ -268,10 +310,7 @@ class UsbDeviceReceiver(
                         }
                     }
                     if (detached != null) {
-                        notifyBeforeDacClose(detached)
-                        try {
-                            detached.connection?.close()
-                        } catch (_: Exception) {}
+                        closeDacConnection(detached)
                         notifyDacDetached(detached)
                     }
                 }
@@ -328,10 +367,7 @@ class UsbDeviceReceiver(
             } catch (_: Exception) {}
         }
         if (detached != null) {
-            notifyBeforeDacClose(detached)
-            try {
-                detached.connection?.close()
-            } catch (_: Exception) {}
+            closeDacConnection(detached)
         }
     }
 
@@ -388,10 +424,7 @@ class UsbDeviceReceiver(
         }
         if (staleDetached != null) {
             android.util.Log.i("BitPerfectDriver", "scanForConnectedAudioDevices: connectedDac no longer valid audio device, clearing")
-            notifyBeforeDacClose(staleDetached)
-            try {
-                staleDetached.connection?.close()
-            } catch (_: Exception) {}
+            closeDacConnection(staleDetached)
             notifyDacDetached(staleDetached)
         }
 
@@ -501,10 +534,7 @@ class UsbDeviceReceiver(
         }
 
         if (replacedDac != null) {
-            notifyBeforeDacClose(replacedDac)
-            try {
-                replacedDac.connection?.close()
-            } catch (_: Exception) {}
+            closeDacConnection(replacedDac)
             notifyDacDetached(replacedDac)
         }
 
@@ -566,18 +596,21 @@ class UsbDeviceReceiver(
             listener.onDacAttached(dacDevice)
         } catch (e: Exception) {
             android.util.Log.e("BitPerfectDriver", "handleDeviceConnected: onDacAttached threw: ${e.message}")
-            synchronized(stateLock) {
+            val shouldClose = synchronized(stateLock) {
                 if (connectedDac === dacDevice) {
                     connectedDac = null
-                }
-                if (currentUsbDevice?.deviceId == device.deviceId) {
-                    currentUsbDevice = null
+                    if (currentUsbDevice?.deviceId == device.deviceId) {
+                        currentUsbDevice = null
+                    }
+                    connectionGen++
+                    true
+                } else {
+                    false
                 }
             }
-            notifyBeforeDacClose(dacDevice)
-            try {
-                connection.close()
-            } catch (_: Exception) {}
+            if (shouldClose) {
+                closeDacConnection(dacDevice)
+            }
             listener.onError("Error initializing USB DAC: ${e.message}")
         }
     }
@@ -585,15 +618,7 @@ class UsbDeviceReceiver(
     fun releaseExclusiveControl(isManual: Boolean = true, beforeClose: (() -> Unit)? = null): Boolean {
         val hadDevice: Boolean
         val dac: UsbDacDevice?
-        if (beforeClose != null) {
-            try {
-                // Ensure caller's native close finishes BEFORE closing the USB connection fd.
-                beforeClose.invoke()
-            } catch (e: Exception) {
-                android.util.Log.e("BitPerfectDriver", "releaseExclusiveControl beforeClose error: ${e.message}")
-            }
-        }
-
+        // Atomically capture & clear connectedDac under stateLock BEFORE running beforeClose/close outside the lock.
         synchronized(stateLock) {
             val trackedId = connectedDac?.usbDevice?.deviceId ?: currentUsbDevice?.deviceId
             dac = connectedDac
@@ -613,22 +638,20 @@ class UsbDeviceReceiver(
         }
 
         if (dac != null) {
-            if (beforeClose == null) {
-                notifyBeforeDacClose(dac)
-                val activeFd = dac.activeFileDescriptor
-                if (activeFd >= 0) {
-                    try {
-                        UsbAudioDriver.resetDeviceFd(activeFd)
-                        android.util.Log.i("BitPerfectDriver", "releaseExclusiveControl: resetDeviceFd completed")
-                    } catch (e: Exception) {
-                        android.util.Log.w("BitPerfectDriver", "releaseExclusiveControl: resetDeviceFd error: ${e.message}")
-                    }
+            closeDacConnection(
+                dac = dac,
+                beforeClose = beforeClose,
+                resetFdIfNoCallback = (beforeClose == null)
+            )
+            android.util.Log.i("BitPerfectDriver", "USB exclusive streaming released to Android OS (connection closed)")
+        } else if (beforeClose != null) {
+            synchronized(closeLock) {
+                try {
+                    beforeClose.invoke()
+                } catch (e: Exception) {
+                    android.util.Log.e("BitPerfectDriver", "releaseExclusiveControl beforeClose error: ${e.message}")
                 }
             }
-            try {
-                dac.connection?.close()
-            } catch (_: Exception) {}
-            android.util.Log.i("BitPerfectDriver", "USB exclusive streaming released to Android OS (connection closed)")
         }
         return hadDevice
     }

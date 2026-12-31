@@ -46,7 +46,17 @@ static void recompute_usb_speed(uac_device_info_t *info) {
                 info->is_high_speed = true;
                 return;
             }
-            if (alt->ep_out_interval >= 1 && alt->ep_out_interval <= 3 &&
+            /* UAC 2.0 High-Speed explicit feedback endpoints use 4-byte 16.16 format (vs 3-byte 10.14 on FS) */
+            if (alt->ep_sync_max_packet >= 4) {
+                info->is_high_speed = true;
+                return;
+            }
+            /* UAC 2.0 High-Speed uses bInterval 1..4 microframes; FS audio endpoints use bInterval == 1 (1 ms) */
+            if (alt->ep_out_interval >= 2 && alt->ep_out_interval <= 4) {
+                info->is_high_speed = true;
+                return;
+            }
+            if (alt->ep_out_interval >= 1 && alt->ep_out_interval <= 4 &&
                 alt->ep_out_max_packet > 0 && alt->num_channels > 0 && alt->subslot_size > 0) {
                 uint32_t min_fs_bytes = 44U * (uint32_t)alt->num_channels * (uint32_t)alt->subslot_size;
                 if (alt->ep_out_max_packet < min_fs_bytes) {

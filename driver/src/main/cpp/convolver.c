@@ -275,6 +275,8 @@ static int build_partition_set(
                 sl *= fade;
                 sr *= fade;
             }
+            if (!isfinite(sl) || fabsf(sl) > 1.0e6f) sl = 0.0f;
+            if (!isfinite(sr) || fabsf(sr) > 1.0e6f) sr = 0.0f;
             out_ps->h_re_l[p][k] = sl;
             out_ps->h_re_r[p][k] = sr;
         }
@@ -484,7 +486,13 @@ int convolver_load_wav_fd(convolver_t *c, int fd, uint32_t target_sample_rate) {
                 uint32_t u = rd_le32(sp);
                 float fv;
                 memcpy(&fv, &u, sizeof(float));
-                v = isfinite(fv) ? fv : 0.0f;
+                if (!isfinite(fv) || fabsf(fv) > 1.0e6f) {
+                    free(irl);
+                    free(irr);
+                    free(buf);
+                    return -1;
+                }
+                v = fv;
             } else if (bytes_per_sample == 2) {
                 v = (float)(int16_t)rd_le16(sp) / 32768.0f;
             } else if (bytes_per_sample == 3) {

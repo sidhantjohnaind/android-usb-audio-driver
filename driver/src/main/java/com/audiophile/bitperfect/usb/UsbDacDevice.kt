@@ -16,6 +16,7 @@ data class UsbDacDevice(
     val productId: Int = usbDevice.productId,
     val deviceName: String = safeDeviceProperty({ usbDevice.productName }, "USB Audio DAC"),
     val manufacturerName: String = safeDeviceProperty({ usbDevice.manufacturerName }, "Generic Audio"),
+    @Volatile
     var capabilities: DacCapabilities? = null
 ) {
     /** Current live file descriptor from [connection], or -1 if closed/unavailable. */

@@ -325,7 +325,8 @@ static int parse_dsf_header(dsd_engine_t *engine) {
     uint64_t sample_count = read_u64_le(fmt_chunk + 32);
     uint32_t block_size = read_u32_le(fmt_chunk + 40);
 
-    if (channel_count != 2 || bits_per_sample != 1 || sample_rate == 0 ||
+    if (channel_count != 2 || bits_per_sample != 1 || sample_rate < 16u ||
+        (sample_rate % 16u) != 0 || (sample_rate / 16u) < 44100u ||
         block_size < 2 || (block_size % 2u) != 0 || block_size > DSD_MAX_BLOCK_SIZE) {
         return -1;
     }
@@ -500,7 +501,9 @@ static int parse_dff_header(dsd_engine_t *engine) {
         }
     }
 
-    if (!is_uncompressed || channels != 2 || sample_rate == 0 || data_offset == 0 || data_size < 4) {
+    if (!is_uncompressed || channels != 2 || sample_rate < 16u ||
+        (sample_rate % 16u) != 0 || (sample_rate / 16u) < 44100u ||
+        data_offset == 0 || data_size < 4) {
         return -1;
     }
 
@@ -585,6 +588,12 @@ int dsd_engine_get_info(const dsd_engine_t *engine, dsd_file_info_t *out_info) {
 
 void dsd_engine_set_dac_format(dsd_engine_t *engine, uint8_t dac_subslot_size, uint8_t dac_bit_depth) {
     if (!engine) return;
+    if (dac_bit_depth != 0 && dac_bit_depth < 24) {
+        /* DoP and 24-bit DSD-to-PCM output require at least 24-bit resolution */
+        engine->dac_subslot_size = 0;
+        engine->dac_bit_depth = dac_bit_depth;
+        return;
+    }
     if (dac_subslot_size == 0) {
         engine->dac_subslot_size = 4;
     } else if (dac_subslot_size == 3 || dac_subslot_size == 4) {
@@ -683,6 +692,9 @@ size_t dsd_engine_read_dop_frames(dsd_engine_t *engine, uint8_t *out_buffer, siz
 
     uint8_t subslot = engine->dac_subslot_size;
     if (subslot != 3 && subslot != 4) {
+        return 0;
+    }
+    if (engine->output_mode == DSD_OUTPUT_DOP && engine->dac_bit_depth < 24) {
         return 0;
     }
 

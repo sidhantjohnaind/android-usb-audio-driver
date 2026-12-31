@@ -24,6 +24,7 @@ add_executable(test_flac_uac
     ../driver/src/main/cpp/convolver.c
 )
 
+target_compile_definitions(test_flac_uac PRIVATE _FILE_OFFSET_BITS=64)
 target_link_libraries(test_flac_uac PRIVATE Threads::Threads m)
 
 enable_testing()

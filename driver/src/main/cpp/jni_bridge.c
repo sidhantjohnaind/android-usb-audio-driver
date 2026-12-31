@@ -42,65 +42,73 @@ static _Atomic float g_spectrum_bands[24];
 
 static jstring safe_new_string_utf(JNIEnv *env, const char *src) {
     if (!env) return NULL;
-    if (!src) return (*env)->NewStringUTF(env, "");
+    const jchar empty = 0;
+    if (!src) return (*env)->NewString(env, &empty, 0);
     size_t len = strlen(src);
-    char *sanitized = (char*)malloc(len + 1);
-    if (!sanitized) return (*env)->NewStringUTF(env, "");
+    if (len == 0) return (*env)->NewString(env, &empty, 0);
+    if (len > (size_t)INT32_MAX || len > SIZE_MAX / sizeof(jchar)) {
+        return (*env)->NewString(env, &empty, 0);
+    }
+
+    jchar *utf16 = (jchar*)malloc(len * sizeof(jchar));
+    if (!utf16) return (*env)->NewString(env, &empty, 0);
+
     size_t i = 0;
+    size_t out = 0;
+    const unsigned char *s = (const unsigned char*)src;
     while (i < len) {
-        unsigned char c = (unsigned char)src[i];
+        unsigned char c = s[i];
         if (c == 0) break;
         if (c < 0x80) {
-            sanitized[i] = (char)c;
+            utf16[out++] = (jchar)c;
             i++;
-        } else if ((c & 0xE0) == 0xC0 && i + 1 < len && ((unsigned char)src[i + 1] & 0xC0) == 0x80 && c >= 0xC2) {
-            sanitized[i] = src[i];
-            sanitized[i + 1] = src[i + 1];
+        } else if ((c & 0xE0) == 0xC0 && c >= 0xC2 && i + 1 < len &&
+                   (s[i + 1] & 0xC0) == 0x80) {
+            uint32_t cp = ((uint32_t)(c & 0x1F) << 6) |
+                          (uint32_t)(s[i + 1] & 0x3F);
+            utf16[out++] = (jchar)cp;
             i += 2;
         } else if ((c & 0xF0) == 0xE0 && i + 2 < len &&
-                   ((unsigned char)src[i + 1] & 0xC0) == 0x80 &&
-                   ((unsigned char)src[i + 2] & 0xC0) == 0x80) {
-            unsigned int cp = ((unsigned int)(c & 0x0F) << 12) |
-                              ((unsigned int)((unsigned char)src[i + 1] & 0x3F) << 6) |
-                              (unsigned int)((unsigned char)src[i + 2] & 0x3F);
-            if (cp >= 0x800 && !(cp >= 0xD800 && cp <= 0xDFFF)) {
-                sanitized[i] = src[i];
-                sanitized[i + 1] = src[i + 1];
-                sanitized[i + 2] = src[i + 2];
+                   (s[i + 1] & 0xC0) == 0x80 &&
+                   (s[i + 2] & 0xC0) == 0x80) {
+            uint32_t cp = ((uint32_t)(c & 0x0F) << 12) |
+                          ((uint32_t)(s[i + 1] & 0x3F) << 6) |
+                          (uint32_t)(s[i + 2] & 0x3F);
+            if (cp >= 0x800U && !(cp >= 0xD800U && cp <= 0xDFFFU)) {
+                utf16[out++] = (jchar)cp;
                 i += 3;
             } else {
-                sanitized[i] = '?';
+                utf16[out++] = (jchar)0xFFFDU;
                 i++;
             }
-        } else if ((c & 0xF8) == 0xF0 && i + 3 < len &&
-                   ((unsigned char)src[i + 1] & 0xC0) == 0x80 &&
-                   ((unsigned char)src[i + 2] & 0xC0) == 0x80 &&
-                   ((unsigned char)src[i + 3] & 0xC0) == 0x80) {
-            unsigned int cp = ((unsigned int)(c & 0x07) << 18) |
-                              ((unsigned int)((unsigned char)src[i + 1] & 0x3F) << 12) |
-                              ((unsigned int)((unsigned char)src[i + 2] & 0x3F) << 6) |
-                              (unsigned int)((unsigned char)src[i + 3] & 0x3F);
-            if (cp >= 0x10000 && cp <= 0x10FFFF) {
-                sanitized[i] = src[i];
-                sanitized[i + 1] = src[i + 1];
-                sanitized[i + 2] = src[i + 2];
-                sanitized[i + 3] = src[i + 3];
+        } else if ((c & 0xF8) == 0xF0 && c <= 0xF4 && i + 3 < len &&
+                   (s[i + 1] & 0xC0) == 0x80 &&
+                   (s[i + 2] & 0xC0) == 0x80 &&
+                   (s[i + 3] & 0xC0) == 0x80) {
+            uint32_t cp = ((uint32_t)(c & 0x07) << 18) |
+                          ((uint32_t)(s[i + 1] & 0x3F) << 12) |
+                          ((uint32_t)(s[i + 2] & 0x3F) << 6) |
+                          (uint32_t)(s[i + 3] & 0x3F);
+            if (cp >= 0x10000U && cp <= 0x10FFFFU) {
+                cp -= 0x10000U;
+                utf16[out++] = (jchar)(0xD800U + (cp >> 10));
+                utf16[out++] = (jchar)(0xDC00U + (cp & 0x3FFU));
                 i += 4;
             } else {
-                sanitized[i] = '?';
+                utf16[out++] = (jchar)0xFFFDU;
                 i++;
             }
         } else {
-            sanitized[i] = '?';
+            utf16[out++] = (jchar)0xFFFDU;
             i++;
         }
     }
-    sanitized[len] = '\0';
-    jstring jstr = (*env)->NewStringUTF(env, sanitized);
-    free(sanitized);
-    if ((*env)->ExceptionCheck(env)) {
-        (*env)->ExceptionClear(env);
-        return (*env)->NewStringUTF(env, "");
+
+    jstring jstr = (*env)->NewString(env, utf16, (jsize)out);
+    free(utf16);
+    if (!jstr || (*env)->ExceptionCheck(env)) {
+        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+        return (*env)->NewString(env, &empty, 0);
     }
     return jstr;
 }
@@ -173,6 +181,7 @@ typedef enum {
 
 typedef struct {
     int                     usb_fd;
+    bool                    owns_usb_fd;
     uac_device_info_t       dev_info;
     const uac_alt_setting_t *active_alt;
     flac_engine_t          *flac_engine;
@@ -184,6 +193,7 @@ typedef struct {
     bool                    is_device_open;
     bool                    is_flac_loaded;
     bool                    is_streaming;
+    bool                    format_dirty;
     bool                    is_ac_claimed;
     bool                    is_as_claimed;
     uint8_t                 claimed_as_iface;
@@ -264,6 +274,18 @@ typedef struct {
     /* Host native sample rate (e.g. 192,000 Hz on Samsung, 48,000 Hz on standard Android) */
     uint32_t                host_native_sample_rate;
 } driver_context_t;
+
+static void close_owned_usb_fd_locked(driver_context_t *ctx) {
+    if (!ctx) return;
+    if (ctx->owns_usb_fd && ctx->usb_fd >= 0) {
+        close(ctx->usb_fd);
+    }
+    ctx->usb_fd = -1;
+    ctx->owns_usb_fd = false;
+    ctx->is_device_open = false;
+    ctx->active_alt = NULL;
+    ctx->format_dirty = true;
+}
 
 static uint8_t active_as_iface_locked(const driver_context_t *ctx) {
     if (!ctx) return 0;
@@ -462,6 +484,7 @@ static void close_all_engines_locked(driver_context_t *ctx) {
     if (ctx->dsd_engine) dsd_engine_close(ctx->dsd_engine);
     ctx->active_format = FORMAT_NONE;
     ctx->is_flac_loaded = false;
+    ctx->format_dirty = true;
 }
 
 static void ensure_engines_created_locked(driver_context_t *ctx) {
@@ -566,7 +589,7 @@ static bool is_next_pcm_format_compat(
     uint8_t cur_ch = atomic_load(&ctx->cb_channels);
     if (cur_ch == 0 || nch != cur_ch) return false;
     if (nfmt == FORMAT_DSD) {
-        return ctx->active_alt->bit_resolution >= 24;
+        return ctx->active_alt->subslot_size >= 3 && ctx->active_alt->bit_resolution >= 24;
     }
     uint8_t cur_bits = ctx->is_streaming ? ctx->streamer.bit_depth : ctx->active_alt->bit_resolution;
     return nbits <= ctx->active_alt->bit_resolution &&
@@ -1286,6 +1309,7 @@ Java_com_audiophile_bitperfect_usb_UsbAudioDriver_nativeFastReleaseToKernel(
     audio_ring_buffer_destroy(&ctx->ring_buffer);
     ctx->pending_gapless_count = 0;
     release_and_reconnect_interfaces_locked(ctx);
+    close_owned_usb_fd_locked(ctx);
     LOGI("nativeFastReleaseToKernel: USB interfaces released and reconnected to kernel cleanly");
     pthread_mutex_unlock(&ctx->mutex);
     return JNI_TRUE;
@@ -1321,6 +1345,8 @@ Java_com_audiophile_bitperfect_usb_UsbAudioDriver_nativeInit(JNIEnv *env, jobjec
     }
 
     ctx->usb_fd = -1;
+    ctx->owns_usb_fd = false;
+    ctx->format_dirty = true;
     atomic_init(&ctx->software_gain, 65536); /* Default to 100% bit-perfect direct passthrough */
     ctx->hw_volume = 1.0f;
     ctx->has_hw_volume_set = false;
@@ -1384,9 +1410,8 @@ Java_com_audiophile_bitperfect_usb_UsbAudioDriver_nativeRelease(JNIEnv *env, job
     /* 4. Release USB interfaces */
     if (ctx->is_device_open && ctx->usb_fd >= 0) {
         release_and_reconnect_interfaces_locked(ctx);
-        ctx->is_device_open = false;
-        ctx->usb_fd = -1;
     }
+    close_owned_usb_fd_locked(ctx);
 
     if (ctx->flac_engine) { flac_engine_destroy(ctx->flac_engine); ctx->flac_engine = NULL; }
     if (ctx->wav_engine) { wav_engine_destroy(ctx->wav_engine); ctx->wav_engine = NULL; }
@@ -1438,9 +1463,7 @@ Java_com_audiophile_bitperfect_usb_UsbAudioDriver_nativeCloseDevice(
     /* 4. Release interfaces back to kernel snd-usb-audio */
     if (ctx->is_device_open && ctx->usb_fd >= 0) {
         release_and_reconnect_interfaces_locked(ctx);
-        ctx->is_device_open = false;
-        ctx->usb_fd = -1;
-        ctx->active_alt = NULL;
+        close_owned_usb_fd_locked(ctx);
         LOGI("nativeCloseDevice: USB exclusive control released back to Android OS (snd-usb-audio reconnected)");
     }
     pthread_mutex_unlock(&ctx->mutex);
@@ -1473,10 +1496,8 @@ Java_com_audiophile_bitperfect_usb_UsbAudioDriver_nativeOpenDevice(
 
     if (ctx->is_device_open && ctx->usb_fd >= 0) {
         release_and_reconnect_interfaces_locked(ctx);
-        ctx->is_device_open = false;
-        ctx->usb_fd = -1;
-        ctx->active_alt = NULL;
     }
+    close_owned_usb_fd_locked(ctx);
 
     jbyte *desc_bytes = (*env)->GetByteArrayElements(env, raw_desc, NULL);
     if (!desc_bytes) {
@@ -1496,10 +1517,19 @@ Java_com_audiophile_bitperfect_usb_UsbAudioDriver_nativeOpenDevice(
         return parse_ret;
     }
 
+    int dup_fd = dup(fd);
+    if (dup_fd < 0) {
+        LOGE("nativeOpenDevice: dup(fd=%d) failed", fd);
+        pthread_mutex_unlock(&ctx->mutex);
+        return -1;
+    }
+
     ctx->dev_info.vendor_id = (uint16_t)vendor_id;
     ctx->dev_info.product_id = (uint16_t)product_id;
-    ctx->usb_fd = fd;
+    ctx->usb_fd = dup_fd;
+    ctx->owns_usb_fd = true;
     ctx->is_device_open = true;
+    ctx->format_dirty = true;
     ctx->is_as_claimed = false;
     ctx->claimed_as_iface = ctx->dev_info.as_interface_num;
     ctx->active_alt = NULL;
@@ -2011,76 +2041,102 @@ static bool start_playback_internal(driver_context_t *ctx, bool is_resume) {
         return false;
     }
 
-    /* Fast path for resume when streamer is already active in silent mode */
+    /* Fast path for resume when streamer is already active in silent mode AND format matches exactly */
     if (is_resume && ctx->is_streaming && atomic_load(&ctx->streamer.silent_mode)) {
-        LOGI("nativeResumePlayback: silent stream active, restarting decoder from frame %llu",
-             (unsigned long long)ctx->playback_start_frame);
-        stop_and_join_decoder_locked(ctx);
-        if (!ctx->is_streaming || !ctx->is_device_open || !atomic_load(&ctx->ring_buffer.initialized)) {
-            pthread_mutex_unlock(&ctx->mutex);
-            return false;
-        }
-        audio_ring_buffer_flush(&ctx->ring_buffer);
-        audio_ring_buffer_reset_stopped(&ctx->ring_buffer);
-        ctx->pending_gapless_count = 0;
-
+        uint32_t fr_sr = 0;
+        uint8_t fr_bits = 0;
+        uint8_t fr_ch = 0;
         bool is_dop = (ctx->active_format == FORMAT_DSD);
-        atomic_store(&ctx->cb_is_dop, is_dop);
-        atomic_store(&ctx->streamer.is_dop, is_dop);
-        atomic_store(&ctx->streamer.suppress_hw_unmute, is_hw_muted_by_volume_locked(ctx));
+        bool speed_active = (fabsf(ctx->playback_speed - 1.0f) > 0.005f) && !is_dop;
+        bool format_matches = !ctx->format_dirty &&
+                              ctx->active_alt != NULL &&
+                              ctx->active_alt == ctx->streamer.alt_setting &&
+                              get_active_track_format_locked(ctx, &fr_sr, &fr_bits, &fr_ch) &&
+                              fr_sr > 0 && fr_ch > 0 &&
+                              ctx->stream_sample_rate > 0 &&
+                              ctx->stream_sample_rate == ctx->streamer.sample_rate &&
+                              ctx->file_sample_rate == fr_sr &&
+                              fr_ch == ctx->streamer.channels &&
+                              ctx->frame_bytes == (size_t)ctx->active_alt->subslot_size * (size_t)fr_ch &&
+                              is_dop == atomic_load(&ctx->streamer.is_dop) &&
+                              !(speed_active && !atomic_load(&ctx->is_resampling)) &&
+                              (!is_dop || (ctx->active_alt->subslot_size >= 3 &&
+                                           ctx->active_alt->bit_resolution >= 24 &&
+                                           ctx->stream_sample_rate == fr_sr));
 
-        ctx->streamer_frame_baseline = atomic_load(&ctx->streamer.total_frames_streamed);
-        reinit_dsp_for_rate_locked(ctx, ctx->stream_sample_rate > 0 ? ctx->stream_sample_rate : 48000);
-        pthread_mutex_lock(&ctx->dsp_mutex);
-        if (atomic_load(&ctx->is_resampling)) resampler_reset(&ctx->resampler);
-        pthread_mutex_unlock(&ctx->dsp_mutex);
+        if (!format_matches) {
+            LOGI("nativeResumePlayback: format dirty or mismatched (dirty=%d, sr=%u, stream=%u, ch=%u, dop=%d); using full reconfigure",
+                 ctx->format_dirty, fr_sr, ctx->stream_sample_rate, fr_ch, is_dop);
+        } else {
+            LOGI("nativeResumePlayback: silent stream active, restarting decoder from frame %llu",
+                 (unsigned long long)ctx->playback_start_frame);
+            stop_and_join_decoder_locked(ctx);
+            if (!ctx->is_streaming || !ctx->is_device_open || !atomic_load(&ctx->ring_buffer.initialized)) {
+                pthread_mutex_unlock(&ctx->mutex);
+                return false;
+            }
+            set_active_engine_dac_format_locked(ctx, ctx->active_alt->subslot_size, ctx->active_alt->bit_resolution);
+            audio_ring_buffer_flush(&ctx->ring_buffer);
+            audio_ring_buffer_reset_stopped(&ctx->ring_buffer);
+            ctx->pending_gapless_count = 0;
 
-        seek_active_engine_locked(ctx, ctx->playback_start_frame);
+            atomic_store(&ctx->cb_is_dop, is_dop);
+            atomic_store(&ctx->streamer.is_dop, is_dop);
+            atomic_store(&ctx->streamer.suppress_hw_unmute, is_hw_muted_by_volume_locked(ctx));
 
-        ctx->is_starting = true;
-        ctx->start_cancelled = false;
-        uint64_t my_gen = atomic_fetch_add(&ctx->start_generation, 1) + 1;
-        size_t prebuffer_bytes = (size_t)ctx->stream_sample_rate / 6 * ctx->frame_bytes;
+            ctx->streamer_frame_baseline = atomic_load(&ctx->streamer.total_frames_streamed);
+            reinit_dsp_for_rate_locked(ctx, ctx->stream_sample_rate);
+            pthread_mutex_lock(&ctx->dsp_mutex);
+            if (atomic_load(&ctx->is_resampling)) resampler_reset(&ctx->resampler);
+            pthread_mutex_unlock(&ctx->dsp_mutex);
 
-        atomic_store(&ctx->decoder_running, true);
-        if (pthread_create(&ctx->decoder_thread, NULL, decode_worker_thread, ctx) != 0) {
-            atomic_store(&ctx->decoder_running, false);
-            ctx->decoder_thread_alive = false;
-            ctx->decoder_thread = 0;
+            seek_active_engine_locked(ctx, ctx->playback_start_frame);
+
+            ctx->is_starting = true;
+            ctx->start_cancelled = false;
+            uint64_t my_gen = atomic_fetch_add(&ctx->start_generation, 1) + 1;
+            size_t prebuffer_bytes = (size_t)ctx->stream_sample_rate / 6 * ctx->frame_bytes;
+
+            atomic_store(&ctx->decoder_running, true);
+            if (pthread_create(&ctx->decoder_thread, NULL, decode_worker_thread, ctx) != 0) {
+                atomic_store(&ctx->decoder_running, false);
+                ctx->decoder_thread_alive = false;
+                ctx->decoder_thread = 0;
+                ctx->is_starting = false;
+                pthread_cond_broadcast(&ctx->start_cond);
+                pthread_mutex_unlock(&ctx->mutex);
+                return false;
+            }
+            ctx->decoder_thread_alive = true;
+            pthread_mutex_unlock(&ctx->mutex);
+
+            int wait_attempts = 0;
+            while (wait_attempts++ < 30 &&
+                   audio_ring_buffer_available_read(&ctx->ring_buffer) < prebuffer_bytes &&
+                   atomic_load(&ctx->decoder_running) &&
+                   atomic_load(&ctx->start_generation) == my_gen) {
+                usleep(5000);
+            }
+
+            pthread_mutex_lock(&ctx->mutex);
+            bool ok = !ctx->start_cancelled && atomic_load(&ctx->start_generation) == my_gen &&
+                      ctx->is_streaming && ctx->is_device_open && atomic_load(&ctx->decoder_running);
+            if (ok) {
+                uac_streamer_set_silent_mode(&ctx->streamer, false);
+                if (!is_hw_muted_by_volume_locked(ctx)) {
+                    uac_set_hardware_mute(ctx->usb_fd, &ctx->dev_info, false);
+                }
+            } else {
+                stop_and_join_decoder_locked(ctx);
+            }
             ctx->is_starting = false;
             pthread_cond_broadcast(&ctx->start_cond);
             pthread_mutex_unlock(&ctx->mutex);
-            return false;
+            return ok;
         }
-        ctx->decoder_thread_alive = true;
-        pthread_mutex_unlock(&ctx->mutex);
-
-        int wait_attempts = 0;
-        while (wait_attempts++ < 30 &&
-               audio_ring_buffer_available_read(&ctx->ring_buffer) < prebuffer_bytes &&
-               atomic_load(&ctx->decoder_running) &&
-               atomic_load(&ctx->start_generation) == my_gen) {
-            usleep(5000);
-        }
-
-        pthread_mutex_lock(&ctx->mutex);
-        bool ok = !ctx->start_cancelled && atomic_load(&ctx->start_generation) == my_gen &&
-                  ctx->is_streaming && ctx->is_device_open && atomic_load(&ctx->decoder_running);
-        if (ok) {
-            uac_streamer_set_silent_mode(&ctx->streamer, false);
-            if (!is_hw_muted_by_volume_locked(ctx)) {
-                uac_set_hardware_mute(ctx->usb_fd, &ctx->dev_info, false);
-            }
-        } else {
-            stop_and_join_decoder_locked(ctx);
-        }
-        ctx->is_starting = false;
-        pthread_cond_broadcast(&ctx->start_cond);
-        pthread_mutex_unlock(&ctx->mutex);
-        return ok;
     }
 
-    if (is_resume && ctx->is_streaming) {
+    if (is_resume && ctx->is_streaming && !ctx->format_dirty) {
         pthread_mutex_unlock(&ctx->mutex);
         return true;
     }
@@ -2111,6 +2167,13 @@ static bool start_playback_internal(driver_context_t *ctx, bool is_resume) {
     }
 
     bool is_dop = (ctx->active_format == FORMAT_DSD);
+    if (is_dop && (alt->subslot_size < 3 || alt->bit_resolution < 24 || stream_sample_rate != sample_rate)) {
+        LOGE("start_playback_internal: DSD/DoP requires native %u Hz with >=3-byte subslot and >=24-bit resolution "
+             "(got %u Hz, subslot=%u, bit_res=%u)",
+             sample_rate, stream_sample_rate, alt->subslot_size, alt->bit_resolution);
+        pthread_mutex_unlock(&ctx->mutex);
+        return false;
+    }
     const uac_alt_setting_t *prev_alt = ctx->active_alt;
     size_t target_frame_bytes = (size_t)alt->subslot_size * (size_t)channels;
     if (target_frame_bytes == 0) {
@@ -2156,6 +2219,7 @@ static bool start_playback_internal(driver_context_t *ctx, bool is_resume) {
         update_cb_snapshot_locked(ctx, alt->subslot_size, channels, is_dop);
         atomic_store(&ctx->streamer.is_dop, is_dop);
         atomic_store(&ctx->streamer.suppress_hw_unmute, is_hw_muted_by_volume_locked(ctx));
+        ctx->format_dirty = false;
 
         reinit_dsp_for_rate_locked(ctx, ctx->stream_sample_rate);
         seek_active_engine_locked(ctx, ctx->playback_start_frame);
@@ -2291,6 +2355,7 @@ static bool start_playback_internal(driver_context_t *ctx, bool is_resume) {
 
     ctx->frame_bytes = target_frame_bytes;
     ctx->streamer_frame_baseline = 0;
+    ctx->format_dirty = false;
 
     /* Allocate ~2 seconds of ring buffer */
     size_t rb_capacity = (size_t)ctx->stream_sample_rate * 2 * ctx->frame_bytes;
@@ -2400,6 +2465,13 @@ static bool start_playback_internal(driver_context_t *ctx, bool is_resume) {
     }
 
     pthread_mutex_lock(&ctx->mutex);
+    /* Sync active_alt in case uac_streamer_start fell back to a different compatible alt setting */
+    if (ctx->streamer.alt_setting && ctx->streamer.alt_setting != ctx->active_alt) {
+        LOGI("start_playback_internal: updating active_alt from %u to fallback alt %u",
+             ctx->active_alt ? ctx->active_alt->alt_setting_idx : 0,
+             ctx->streamer.alt_setting->alt_setting_idx);
+        ctx->active_alt = ctx->streamer.alt_setting;
+    }
     /* Re-sync suppress_hw_unmute in case nativeSetVolume updated hw_volume during start */
     atomic_store(&ctx->streamer.suppress_hw_unmute, is_hw_muted_by_volume_locked(ctx));
     ctx->is_streaming = true;
@@ -2730,7 +2802,26 @@ Java_com_audiophile_bitperfect_usb_UsbAudioDriver_nativeSetKeepDacOn(
                 local_as_claimed = true;
                 local_claimed_as_iface = as_if;
             }
-            uac_set_sample_rate(local_fd, &ctx->dev_info, alt, wake_rate);
+            int sr_ret = uac_set_sample_rate(local_fd, &ctx->dev_info, alt, wake_rate);
+            if (sr_ret != 0) {
+                uint32_t cur_hw_rate = 0;
+                if (uac_get_cur_sample_rate(local_fd, &ctx->dev_info, alt, &cur_hw_rate) != 0 ||
+                    cur_hw_rate != wake_rate) {
+                    LOGE("nativeSetKeepDacOn: failed to set DAC sample rate to %u Hz (ret=%d, cur=%u Hz)",
+                         wake_rate, sr_ret, cur_hw_rate);
+                    pthread_mutex_lock(&ctx->mutex);
+                    ctx->is_ac_claimed = local_ac_claimed;
+                    ctx->is_as_claimed = local_as_claimed;
+                    ctx->claimed_as_iface = local_claimed_as_iface;
+                    if (ctx->is_device_open && ctx->usb_fd >= 0) {
+                        release_and_reconnect_interfaces_locked(ctx);
+                    }
+                    ctx->is_starting = false;
+                    pthread_cond_broadcast(&ctx->start_cond);
+                    pthread_mutex_unlock(&ctx->mutex);
+                    return JNI_FALSE;
+                }
+            }
             usleep(20000);
 
             bool started = false;
@@ -2766,13 +2857,14 @@ Java_com_audiophile_bitperfect_usb_UsbAudioDriver_nativeSetKeepDacOn(
             if (started && !ctx->start_cancelled && ctx->keep_dac_on &&
                 atomic_load(&ctx->start_generation) == my_gen) {
                 atomic_store(&ctx->streamer.suppress_hw_unmute, is_hw_muted_by_volume_locked(ctx));
-                ctx->active_alt = alt;
+                ctx->active_alt = ctx->streamer.alt_setting ? ctx->streamer.alt_setting : alt;
                 ctx->stream_sample_rate = wake_rate;
-                ctx->frame_bytes = (size_t)alt->subslot_size * (size_t)wake_ch;
-                update_cb_snapshot_locked(ctx, alt->subslot_size, wake_ch, false);
+                ctx->frame_bytes = (size_t)ctx->active_alt->subslot_size * (size_t)wake_ch;
+                ctx->format_dirty = true;
+                update_cb_snapshot_locked(ctx, ctx->active_alt->subslot_size, wake_ch, false);
                 ctx->is_streaming = true;
                 LOGI("nativeSetKeepDacOn: DAC woken with 0-PCM digital silence (%u Hz, alt=%u)",
-                     wake_rate, alt->alt_setting_idx);
+                     wake_rate, ctx->active_alt->alt_setting_idx);
             } else {
                 if (started) {
                     ctx->is_streaming = true;
@@ -3460,6 +3552,7 @@ Java_com_audiophile_bitperfect_usb_UsbAudioDriver_nativeSharedPcmOpenFd(
         dec->flac = flac_engine_create();
         if (dec->flac) {
             open_ok = flac_engine_open_fd(dec->flac, fd);
+            fd = -1; /* flac_engine_open_fd always takes ownership of fd */
             if (open_ok == 0) {
                 flac_file_info_t info;
                 if (flac_engine_get_info(dec->flac, &info) == 0) {
@@ -3472,15 +3565,13 @@ Java_com_audiophile_bitperfect_usb_UsbAudioDriver_nativeSharedPcmOpenFd(
                 } else {
                     open_ok = -1;
                 }
-            } else {
-                /* flac_engine_open_fd already closed fd */
-                fd = -1;
             }
         }
     } else if (memcmp(magic, "RIFF", 4) == 0 || memcmp(magic, "RIFX", 4) == 0 || memcmp(magic, "RF64", 4) == 0) {
         dec->wav = wav_engine_create();
         if (dec->wav) {
             open_ok = wav_engine_open_fd(dec->wav, fd);
+            fd = -1; /* wav_engine_open_fd always takes ownership of fd */
             if (open_ok == 0) {
                 wav_file_info_t info;
                 if (wav_engine_get_info(dec->wav, &info) == 0) {
@@ -3493,8 +3584,6 @@ Java_com_audiophile_bitperfect_usb_UsbAudioDriver_nativeSharedPcmOpenFd(
                 } else {
                     open_ok = -1;
                 }
-            } else {
-                fd = -1;
             }
         }
     } else if (nread >= 12 && memcmp(magic, "FORM", 4) == 0 &&
@@ -3502,6 +3591,7 @@ Java_com_audiophile_bitperfect_usb_UsbAudioDriver_nativeSharedPcmOpenFd(
         dec->aiff = aiff_engine_create();
         if (dec->aiff) {
             open_ok = aiff_engine_open_fd(dec->aiff, fd);
+            fd = -1; /* aiff_engine_open_fd always takes ownership of fd */
             if (open_ok == 0) {
                 aiff_file_info_t info;
                 if (aiff_engine_get_info(dec->aiff, &info) == 0) {
@@ -3514,8 +3604,6 @@ Java_com_audiophile_bitperfect_usb_UsbAudioDriver_nativeSharedPcmOpenFd(
                 } else {
                     open_ok = -1;
                 }
-            } else {
-                fd = -1;
             }
         }
     }

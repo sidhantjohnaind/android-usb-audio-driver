@@ -11,9 +11,78 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
+import java.lang.ref.WeakReference
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+
+/**
+ * Coordinates single AudioFocusRequest ownership between [BitPerfectPlayer] and [CallAudioHandler]
+ * so our own focus requests never tear down our own exclusive USB DAC playback.
+ */
+internal object AudioFocusCoordinator {
+    private val playerRefs = CopyOnWriteArrayList<WeakReference<BitPerfectPlayer>>()
+    private val handlerRefs = CopyOnWriteArrayList<WeakReference<CallAudioHandler>>()
+    @Volatile
+    private var lastOwnFocusRequestUptimeMs: Long = 0L
+
+    fun registerPlayer(player: BitPerfectPlayer) {
+        playerRefs.removeAll { it.get() == null || it.get() === player }
+        playerRefs.add(WeakReference(player))
+    }
+
+    fun unregisterPlayer(player: BitPerfectPlayer) {
+        playerRefs.removeAll { it.get() == null || it.get() === player }
+    }
+
+    fun registerHandler(handler: CallAudioHandler) {
+        handlerRefs.removeAll { it.get() == null || it.get() === handler }
+        handlerRefs.add(WeakReference(handler))
+    }
+
+    fun unregisterHandler(handler: CallAudioHandler) {
+        handlerRefs.removeAll { it.get() == null || it.get() === handler }
+    }
+
+    fun markOwnFocusRequest() {
+        lastOwnFocusRequestUptimeMs = SystemClock.uptimeMillis()
+    }
+
+    fun isWithinOwnFocusRequestWindow(
+        nowMs: Long = SystemClock.uptimeMillis(),
+        windowMs: Long = 2000L
+    ): Boolean {
+        val last = lastOwnFocusRequestUptimeMs
+        return last > 0L && (nowMs - last) in 0L..windowMs
+    }
+
+    fun onPlayerRequestingFocus() {
+        markOwnFocusRequest()
+        for (ref in handlerRefs) {
+            val h = ref.get()
+            if (h != null) {
+                h.extendExternalDetectionSuppression(2500L)
+                h.abandonOwnFocusForPlayerDelegation()
+            } else {
+                handlerRefs.remove(ref)
+            }
+        }
+    }
+
+    fun delegateFocusRequestToPlayer(): Boolean? {
+        for (ref in playerRefs) {
+            val p = ref.get()
+            if (p != null) {
+                markOwnFocusRequest()
+                return p.requestFocusFromCoordinator()
+            } else {
+                playerRefs.remove(ref)
+            }
+        }
+        return null
+    }
+}
 
 interface CallAudioListener {
     fun onCallDetected(isRinging: Boolean)
@@ -42,7 +111,7 @@ class CallAudioHandler(
     private val myPid = android.os.Process.myPid()
 
     private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-    @Volatile
+    private val focusLock = Any()
     private var focusRequest: AudioFocusRequest? = null
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -96,6 +165,8 @@ class CallAudioHandler(
     @Volatile
     private var sawRealCallSinceRefresh = false
     @Volatile
+    private var deferredCallRecheck = false
+    @Volatile
     private var isReleased = false
 
     // Cached best-effort reflection handles for hidden AudioPlaybackConfiguration getters
@@ -114,6 +185,25 @@ class CallAudioHandler(
 
     fun suppressExternalDetection(durationMs: Long = 1500L) {
         suppressExternalDetectionUntil = SystemClock.uptimeMillis() + durationMs
+    }
+
+    internal fun extendExternalDetectionSuppression(durationMs: Long) {
+        val target = SystemClock.uptimeMillis() + durationMs
+        if (target > suppressExternalDetectionUntil) {
+            suppressExternalDetectionUntil = target
+        }
+    }
+
+    internal fun abandonOwnFocusForPlayerDelegation() {
+        val req = synchronized(focusLock) {
+            focusRequest.also { focusRequest = null }
+        } ?: return
+        try {
+            audioManager.abandonAudioFocusRequest(req)
+            Log.d(TAG, "CallAudioHandler: yielded duplicate focus request to BitPerfectPlayer")
+        } catch (e: Exception) {
+            Log.w(TAG, "CallAudioHandler: abandonOwnFocusForPlayerDelegation error: ${e.message}")
+        }
     }
 
     /** After an auto-resume, suppress the specific piid of the player that caused the release. */
@@ -222,16 +312,51 @@ class CallAudioHandler(
     private val phoneMicEnforceRunnable = Runnable { enforcePhoneMicRouting("delayed_check") }
     private val phoneMicFollowUpRunnable = Runnable { enforcePhoneMicRouting("followup_check") }
     private val clearEnforcingPhoneMicRunnable = Runnable { isEnforcingPhoneMic = false }
-    private val clearInternalModeResetRunnable = Runnable { isInternalModeReset = false }
+    private val clearInternalModeResetRunnable = Runnable {
+        isInternalModeReset = false
+        val currentMode = audioManager.mode
+        if (currentMode == AudioManager.MODE_RINGTONE ||
+            currentMode == AudioManager.MODE_IN_CALL ||
+            currentMode == AudioManager.MODE_IN_COMMUNICATION
+        ) {
+            deferredCallRecheck = false
+            handleModeChanged(currentMode)
+        } else {
+            deferredCallRecheck = false
+            if (currentMode == AudioManager.MODE_NORMAL && isCallActive.compareAndSet(true, false)) {
+                clearPhoneMicRouting()
+                snapshotBaselinePlayers()
+                listener.onCallEnded()
+            }
+        }
+    }
+
+    private fun isExternalMediaSuppressed(nowMs: Long = SystemClock.uptimeMillis()): Boolean {
+        return BitPerfectService.isCarModeActive ||
+            nowMs < suppressExternalDetectionUntil ||
+            AudioFocusCoordinator.isWithinOwnFocusRequestWindow(nowMs)
+    }
+
+    private fun isRealCallMode(mode: Int): Boolean {
+        if (mode == AudioManager.MODE_RINGTONE || mode == AudioManager.MODE_IN_CALL) return true
+        if (mode == AudioManager.MODE_IN_COMMUNICATION) {
+            // Do not mistake our own HAL routing refresh pulse for a real VoIP call.
+            if (isInternalModeReset && routingRefreshInFlight.get()) {
+                deferredCallRecheck = true
+                return false
+            }
+            return true
+        }
+        return false
+    }
 
     private val audioFocusListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
-        Log.i(TAG, "CallAudioHandler: onAudioFocusChange: $focusChange, mode: ${audioManager.mode}")
+        val mode = audioManager.mode
+        val nowMs = SystemClock.uptimeMillis()
+        Log.i(TAG, "CallAudioHandler: onAudioFocusChange: $focusChange, mode: $mode")
         when (focusChange) {
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
-                val mode = audioManager.mode
-                val isCall = (mode == AudioManager.MODE_RINGTONE ||
-                    mode == AudioManager.MODE_IN_CALL ||
-                    mode == AudioManager.MODE_IN_COMMUNICATION)
+                val isCall = isRealCallMode(mode)
                 if (isCall) {
                     sawRealCallSinceRefresh = true
                     if (autoReleaseCallEnabled && isCallActive.compareAndSet(false, true)) {
@@ -242,12 +367,16 @@ class CallAudioHandler(
                         schedulePhoneMicEnforcement()
                     }
                 } else {
+                    if (isExternalMediaSuppressed(nowMs)) {
+                        Log.d(TAG, "CallAudioHandler: Ignoring AUDIOFOCUS_LOSS_TRANSIENT (suppressed/carMode/ownFocus)")
+                        return@OnAudioFocusChangeListener
+                    }
                     if (autoReleaseMediaEnabled && !isCallActive.get() && !isMediaActive &&
                         isManuallyReleased?.invoke() != true &&
                         (isPlayerPlaying?.invoke() == true || isHoldingDac?.invoke() == true)
                     ) {
                         isMediaActive = true
-                        mediaActiveStartTime = SystemClock.uptimeMillis()
+                        mediaActiveStartTime = nowMs
                         mainHandler.removeCallbacks(mediaEndedRunnable)
                         listener.onExternalMediaDetected("Transient Video / Reels")
                     }
@@ -256,10 +385,7 @@ class CallAudioHandler(
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
                 // Only treat ducking as an interruption if an actual call mode is active;
                 // never tear down the exclusive USB DAC for short notifications or GPS prompts.
-                val mode = audioManager.mode
-                val isCall = (mode == AudioManager.MODE_RINGTONE ||
-                    mode == AudioManager.MODE_IN_CALL ||
-                    mode == AudioManager.MODE_IN_COMMUNICATION)
+                val isCall = isRealCallMode(mode)
                 if (isCall) {
                     sawRealCallSinceRefresh = true
                     if (autoReleaseCallEnabled && isCallActive.compareAndSet(false, true)) {
@@ -282,7 +408,7 @@ class CallAudioHandler(
                             listener.onCallEnded()
                         }
                     } else {
-                        Log.d(TAG, "CallAudioHandler: AUDIOFOCUS_GAIN while still in call mode ${audioManager.mode}; keeping call active")
+                        Log.d(TAG, "CallAudioHandler: AUDIOFOCUS_GAIN while still in call mode $mode; keeping call active")
                     }
                 } else if (isMediaActive) {
                     mainHandler.removeCallbacks(mediaEndedRunnable)
@@ -293,10 +419,7 @@ class CallAudioHandler(
                 }
             }
             AudioManager.AUDIOFOCUS_LOSS -> {
-                val mode = audioManager.mode
-                val isCall = (mode == AudioManager.MODE_RINGTONE ||
-                    mode == AudioManager.MODE_IN_CALL ||
-                    mode == AudioManager.MODE_IN_COMMUNICATION)
+                val isCall = isRealCallMode(mode)
                 if (isCall) {
                     sawRealCallSinceRefresh = true
                     if (autoReleaseCallEnabled && isCallActive.compareAndSet(false, true)) {
@@ -307,13 +430,17 @@ class CallAudioHandler(
                         schedulePhoneMicEnforcement()
                     }
                 } else {
+                    if (isExternalMediaSuppressed(nowMs)) {
+                        Log.d(TAG, "CallAudioHandler: Ignoring AUDIOFOCUS_LOSS (suppressed/carMode/ownFocus)")
+                        return@OnAudioFocusChangeListener
+                    }
                     if (autoReleaseMediaEnabled && !isCallActive.get() && !isMediaActive &&
                         isManuallyReleased?.invoke() != true &&
                         (isPlayerPlaying?.invoke() == true || isHoldingDac?.invoke() == true)
                     ) {
                         onFastReleaseUsb?.invoke()
                         isMediaActive = true
-                        mediaActiveStartTime = SystemClock.uptimeMillis()
+                        mediaActiveStartTime = nowMs
                         mainHandler.removeCallbacks(mediaEndedRunnable)
                         listener.onExternalMediaDetected("YouTube / Media App")
                     }
@@ -323,6 +450,7 @@ class CallAudioHandler(
     }
 
     init {
+        AudioFocusCoordinator.registerHandler(this)
         snapshotBaselinePlayers()
         // Mode listener for phone calls (Android 12+)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -465,13 +593,15 @@ class CallAudioHandler(
             }
         }
 
-        // 2. Filter out non-media usages
+        // 2. Filter out non-media usages (do not tear down exclusive USB DAC for brief prompts/nav/assistant).
         val usage = config.audioAttributes?.usage ?: 0
         if (usage == AudioAttributes.USAGE_NOTIFICATION ||
             usage == AudioAttributes.USAGE_NOTIFICATION_RINGTONE ||
             usage == AudioAttributes.USAGE_ALARM ||
             usage == AudioAttributes.USAGE_ASSISTANCE_SONIFICATION ||
-            usage == AudioAttributes.USAGE_ASSISTANCE_ACCESSIBILITY) {
+            usage == AudioAttributes.USAGE_ASSISTANCE_ACCESSIBILITY ||
+            usage == AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE ||
+            usage == AudioAttributes.USAGE_ASSISTANT) {
             return false
         }
 
@@ -487,16 +617,16 @@ class CallAudioHandler(
     }
 
     fun handleModeChanged(mode: Int) {
-        // Never suppress real VoIP MODE_IN_COMMUNICATION transitions after our pulse has reverted.
+        // Never suppress real telephony calls (MODE_RINGTONE / MODE_IN_CALL) or real VoIP calls
+        // after our brief routing pulse has reverted.
         if (isInternalModeReset) {
-            if (mode == AudioManager.MODE_NORMAL) {
+            if (mode == AudioManager.MODE_NORMAL && !isCallActive.get()) {
                 Log.d(TAG, "CallAudioHandler: ignoring internal mode reset: mode=$mode")
                 return
             }
-            if (mode == AudioManager.MODE_IN_COMMUNICATION &&
-                (routingRefreshInFlight.get() || audioManager.mode != AudioManager.MODE_IN_COMMUNICATION)
-            ) {
-                Log.d(TAG, "CallAudioHandler: ignoring internal mode reset: mode=$mode")
+            if (mode == AudioManager.MODE_IN_COMMUNICATION && routingRefreshInFlight.get()) {
+                deferredCallRecheck = true
+                Log.d(TAG, "CallAudioHandler: deferring MODE_IN_COMMUNICATION check until internal routing pulse ends")
                 return
             }
         }
@@ -636,12 +766,15 @@ class CallAudioHandler(
         val myGen = routingRefreshGen.incrementAndGet()
         routingRefreshThread = Thread.currentThread()
         sawRealCallSinceRefresh = false
+        deferredCallRecheck = false
         var switchedToComm = false
         try {
             mainHandler.removeCallbacks(clearInternalModeResetRunnable)
             isInternalModeReset = true
             Log.i(TAG, "refreshSystemAudioRouting: Triggering HAL routing refresh for USB DAC...")
-            if (isReleased || myGen != routingRefreshGen.get() || audioManager.mode != AudioManager.MODE_NORMAL) {
+            if (isReleased || myGen != routingRefreshGen.get() || audioManager.mode != AudioManager.MODE_NORMAL ||
+                isCallActive.get() || sawRealCallSinceRefresh
+            ) {
                 isInternalModeReset = false
                 return
             }
@@ -670,9 +803,11 @@ class CallAudioHandler(
                 } catch (_: Exception) {}
             }
             isInternalModeReset = false
+            deferredCallRecheck = false
             Thread.currentThread().interrupt()
         } catch (e: Exception) {
             isInternalModeReset = false
+            deferredCallRecheck = false
             Log.e(TAG, "refreshSystemAudioRouting error: ${e.message}")
         } finally {
             if (routingRefreshThread === Thread.currentThread()) {
@@ -686,7 +821,17 @@ class CallAudioHandler(
         return try {
             mainHandler.removeCallbacks(mediaEndedRunnable)
             isMediaActive = false
+            extendExternalDetectionSuppression(2500L)
             snapshotBaselinePlayers()
+
+            // Delegate to BitPerfectPlayer when registered so only ONE AudioFocusRequest exists in the process.
+            val delegated = AudioFocusCoordinator.delegateFocusRequestToPlayer()
+            if (delegated != null) {
+                Log.i(TAG, "CallAudioHandler: delegated requestAudioFocus to BitPerfectPlayer -> $delegated")
+                return delegated
+            }
+
+            AudioFocusCoordinator.markOwnFocusRequest()
             val audioAttributes = AudioAttributes.Builder()
                 .setUsage(AudioAttributes.USAGE_MEDIA)
                 .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
@@ -698,7 +843,9 @@ class CallAudioHandler(
                 .setOnAudioFocusChangeListener(audioFocusListener, mainHandler)
                 .build()
 
-            focusRequest = request
+            synchronized(focusLock) {
+                focusRequest = request
+            }
             val res = audioManager.requestAudioFocus(request)
             Log.i(TAG, "CallAudioHandler: requestAudioFocus result: $res")
             res == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
@@ -709,11 +856,11 @@ class CallAudioHandler(
     }
 
     fun abandonAudioFocus() {
+        val req = synchronized(focusLock) {
+            focusRequest.also { focusRequest = null }
+        } ?: return
         try {
-            focusRequest?.let {
-                audioManager.abandonAudioFocusRequest(it)
-                focusRequest = null
-            }
+            audioManager.abandonAudioFocusRequest(req)
             Log.i(TAG, "CallAudioHandler: audio focus abandoned")
         } catch (e: Exception) {
             Log.e(TAG, "CallAudioHandler: Error abandoning audio focus: ${e.message}")
@@ -722,6 +869,7 @@ class CallAudioHandler(
 
     fun release() {
         isReleased = true
+        AudioFocusCoordinator.unregisterHandler(this)
         routingRefreshGen.incrementAndGet()
         routingRefreshThread?.interrupt()
         abandonAudioFocus()
@@ -732,6 +880,7 @@ class CallAudioHandler(
         mainHandler.removeCallbacks(clearEnforcingPhoneMicRunnable)
         mainHandler.removeCallbacks(clearInternalModeResetRunnable)
         isInternalModeReset = false
+        deferredCallRecheck = false
         suppressedPiids.clear()
         baselineExternalPiids.clear()
         interruptingExternalPiids.clear()

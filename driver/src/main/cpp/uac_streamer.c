@@ -327,14 +327,19 @@ static void* streamer_thread_func(void *arg) {
         fill_urb(streamer, urb, buf);
 
 #if HAS_USBFS
+        int st_init = atomic_load(&streamer->state);
+        if (st_init != STREAMER_STATE_PLAYING && st_init != STREAMER_STATE_PAUSED) {
+            break;
+        }
+        atomic_store(&streamer->data_urb_inflight[i], true);
         int ret = ioctl(streamer->usb_fd, USBDEVFS_SUBMITURB, urb);
         int err = (ret < 0) ? errno : 0;
         LOGI("streamer_thread: initial SUBMITURB %u (len=%d, pkts=%d, ep=0x%02x): ret=%d (errno=%d: %s)",
              i, urb->buffer_length, urb->number_of_packets, urb->endpoint, ret, err, err ? strerror(err) : "OK");
         if (ret == 0) {
-            atomic_store(&streamer->data_urb_inflight[i], true);
             active_urbs++;
         } else {
+            atomic_store(&streamer->data_urb_inflight[i], false);
             LOGE("streamer_thread: failed to submit initial URB %u: %s", i, strerror(err));
         }
 #else
@@ -368,11 +373,17 @@ static void* streamer_thread_func(void *arg) {
             fb_urb->iso_frame_desc[0].status = 0;
             fb_urb->status = 0;
 
+            int st_fb_init = atomic_load(&streamer->state);
+            if (st_fb_init != STREAMER_STATE_PLAYING && st_fb_init != STREAMER_STATE_PAUSED) {
+                fb_retired[f] = true;
+                break;
+            }
+            atomic_store(&streamer->feedback_urb_inflight[f], true);
             int fb_ret = ioctl(streamer->usb_fd, USBDEVFS_SUBMITURB, fb_urb);
             if (fb_ret == 0) {
-                atomic_store(&streamer->feedback_urb_inflight[f], true);
                 submitted_fb++;
             } else {
+                atomic_store(&streamer->feedback_urb_inflight[f], false);
                 int err = errno;
                 LOGW("streamer_thread: Feedback endpoint 0x%02x URB %d submission failed (%s).",
                      streamer->ep_sync_addr, f, strerror(err));
@@ -447,11 +458,27 @@ static void* streamer_thread_func(void *arg) {
                     uint32_t pps = streamer->packets_per_sec ? streamer->packets_per_sec : 1000;
                     uint32_t expected_16_16 = (uint32_t)(((uint64_t)streamer->sample_rate << 16) / pps);
                     uint32_t tol = expected_16_16 / 5; /* 20% tolerance */
-                    if (fb_val < (expected_16_16 - tol) && (fb_val << 2) >= (expected_16_16 - tol) && (fb_val << 2) <= (expected_16_16 + tol)) {
-                        fb_val <<= 2;
+                    uint32_t lo = (expected_16_16 > tol) ? (expected_16_16 - tol) : 0;
+                    uint32_t hi = expected_16_16 + tol;
+
+                    uint64_t fb_scaled = (uint64_t)fb_val;
+                    if (streamer->is_high_speed && pps < 8000U && (8000U % pps) == 0) {
+                        /* High-Speed feedback reports samples per 125us microframe; scale to samples per OUT packet */
+                        uint64_t uf_per_pkt = (uint64_t)(8000U / pps);
+                        uint64_t per_uf_scaled = fb_scaled * uf_per_pkt;
+                        if (per_uf_scaled >= lo && per_uf_scaled <= hi) {
+                            fb_scaled = per_uf_scaled;
+                        } else if ((per_uf_scaled << 2) >= lo && (per_uf_scaled << 2) <= hi) {
+                            fb_scaled = per_uf_scaled << 2;
+                        } else if (fb_scaled < lo && (fb_scaled << 2) >= lo && (fb_scaled << 2) <= hi) {
+                            fb_scaled <<= 2;
+                        }
+                    } else if (fb_scaled < lo && (fb_scaled << 2) >= lo && (fb_scaled << 2) <= hi) {
+                        fb_scaled <<= 2;
                     }
 
-                    if (fb_val >= (expected_16_16 - tol) && fb_val <= (expected_16_16 + tol)) {
+                    if (fb_scaled >= lo && fb_scaled <= hi && fb_scaled <= UINT32_MAX) {
+                        fb_val = (uint32_t)fb_scaled;
                         streamer->base_samples_per_pkt = fb_val >> 16;
                         streamer->frac_remainder = fb_val & 0xFFFF;
                         if (streamer->frac_denom != 65536) {
@@ -484,14 +511,18 @@ static void* streamer_thread_func(void *arg) {
                 }
 
                 if (!fb_retired[fb_idx]) {
+                    int st_now = atomic_load(&streamer->state);
+                    if (st_now != STREAMER_STATE_PLAYING && st_now != STREAMER_STATE_PAUSED) {
+                        break;
+                    }
                     reaped->iso_frame_desc[0].length = (unsigned int)streamer->ep_sync_pkt_len;
                     reaped->iso_frame_desc[0].actual_length = 0;
                     reaped->iso_frame_desc[0].status = 0;
                     reaped->status = 0;
+                    atomic_store(&streamer->feedback_urb_inflight[fb_idx], true);
                     int sub_fb = ioctl(streamer->usb_fd, USBDEVFS_SUBMITURB, reaped);
-                    if (sub_fb == 0) {
-                        atomic_store(&streamer->feedback_urb_inflight[fb_idx], true);
-                    } else {
+                    if (sub_fb != 0) {
+                        atomic_store(&streamer->feedback_urb_inflight[fb_idx], false);
                         LOGW("streamer_thread: re-SUBMITURB feedback failed: %s", strerror(errno));
                         fb_retired[fb_idx] = true;
                         bool any_active = false;
@@ -529,10 +560,16 @@ static void* streamer_thread_func(void *arg) {
                     !atomic_load(&streamer->request_fadeout) &&
                     !atomic_load(&streamer->silent_mode) &&
                     !atomic_load(&streamer->suppress_hw_unmute)) {
-                    atomic_store(&streamer->hw_unmute_done, true);
-                    if (streamer->usb_fd >= 0 && streamer->device_info) {
-                        uac_set_hardware_mute(streamer->usb_fd, streamer->device_info, false);
-                        LOGI("streamer_thread: isochronous stream established with digital silence preroll, DAC hardware unmuted");
+                    bool exp_unmute = false;
+                    if (atomic_compare_exchange_strong(&streamer->hw_unmute_done, &exp_unmute, true)) {
+                        if (atomic_load(&streamer->state) == STREAMER_STATE_PLAYING &&
+                            !atomic_load(&streamer->request_fadeout) &&
+                            !atomic_load(&streamer->silent_mode) &&
+                            !atomic_load(&streamer->suppress_hw_unmute) &&
+                            streamer->usb_fd >= 0 && streamer->device_info) {
+                            uac_set_hardware_mute(streamer->usb_fd, streamer->device_info, false);
+                            LOGI("streamer_thread: isochronous stream established with digital silence preroll, DAC hardware unmuted");
+                        }
                     }
                 }
             }
@@ -546,10 +583,14 @@ static void* streamer_thread_func(void *arg) {
             uint8_t *buf = (uint8_t*)reaped->buffer;
             fill_urb(streamer, reaped, buf);
 
+            int st_now = atomic_load(&streamer->state);
+            if (st_now != STREAMER_STATE_PLAYING && st_now != STREAMER_STATE_PAUSED) {
+                break;
+            }
+            if (data_idx >= 0) atomic_store(&streamer->data_urb_inflight[data_idx], true);
             int sub_ret = ioctl(streamer->usb_fd, USBDEVFS_SUBMITURB, reaped);
-            if (sub_ret == 0) {
-                if (data_idx >= 0) atomic_store(&streamer->data_urb_inflight[data_idx], true);
-            } else {
+            if (sub_ret != 0) {
+                if (data_idx >= 0) atomic_store(&streamer->data_urb_inflight[data_idx], false);
                 int err = errno;
                 LOGE("streamer_thread: re-SUBMITURB failed: ret=%d (errno=%d: %s)", sub_ret, err, strerror(err));
                 atomic_store(&streamer->state, STREAMER_STATE_ERROR);
@@ -850,6 +891,7 @@ int uac_streamer_start(uac_streamer_t *streamer) {
             if (!uac_is_sample_rate_supported(fb_alt, streamer->sample_rate)) continue;
 
             uint8_t fb_if = fb_alt->interface_num ? fb_alt->interface_num : as_if;
+            if (fb_if != as_if) continue; /* Never switch an unclaimed streaming interface */
             LOGI("uac_streamer_start: trying compatible fallback iface %u alt %u (subslot=%u, bit_res=%u)",
                  fb_if, fb_alt->alt_setting_idx, fb_alt->subslot_size, fb_alt->bit_resolution);
             alt_ret = uac_set_interface_alt(streamer->usb_fd, fb_if, fb_alt->alt_setting_idx);
@@ -953,7 +995,9 @@ int uac_streamer_stop_custom(uac_streamer_t *streamer, bool switch_to_alt0) {
         usleep(15000);
     }
 
-    /* 2. Hardware MUTE the DAC Feature Unit while digital silence is flowing! */
+    /* 2. Suppress worker unmute and Hardware MUTE the DAC Feature Unit while digital silence is flowing! */
+    atomic_store(&streamer->suppress_hw_unmute, true);
+    bool prev_unmute_done = atomic_exchange(&streamer->hw_unmute_done, true);
     if (streamer->usb_fd >= 0 && streamer->device_info) {
         uac_set_hardware_mute(streamer->usb_fd, streamer->device_info, true);
         usleep(15000);
@@ -983,6 +1027,11 @@ int uac_streamer_stop_custom(uac_streamer_t *streamer, bool switch_to_alt0) {
         pthread_join(tid, NULL);
         streamer->thread_handle = NULL;
         streamer->thread_created = false;
+    }
+
+    /* Ensure DAC stays muted if the worker thread was mid-flight unmuting before stopping */
+    if (prev_unmute_done && streamer->usb_fd >= 0 && streamer->device_info) {
+        uac_set_hardware_mute(streamer->usb_fd, streamer->device_info, true);
     }
 
     /* 5. Switch to Alternate Setting 0 (Zero-bandwidth / idle) only if requested. */

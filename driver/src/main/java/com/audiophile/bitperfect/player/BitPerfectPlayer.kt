@@ -21,6 +21,7 @@ import android.os.SystemClock
 import com.audiophile.bitperfect.usb.DriverTelemetry
 import com.audiophile.bitperfect.usb.UsbAudioDriver
 import com.audiophile.bitperfect.usb.UsbDacDevice
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -46,6 +47,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.coroutineContext
 
 class BitPerfectPlayer(private val driver: UsbAudioDriver) {
@@ -55,7 +57,29 @@ class BitPerfectPlayer(private val driver: UsbAudioDriver) {
         private const val MAX_DECODED_WAV_BYTES = 250_000_000L
         private const val ENCODING_PCM_24BIT_PACKED_COMPAT = 21
         private const val ENCODING_PCM_32BIT_COMPAT = 22
+        private const val MAX_EOS_STALL_ITERATIONS = 100
+        private const val MAX_PRE_EOS_IDLE_ITERATIONS = 500
         private val DSD_ARTIST_REGEX = Regex("""^DSD(64|128|256|512)\b""", RegexOption.IGNORE_CASE)
+    }
+
+    private data class PcmPositionBase(val seekBaseFrame: Long, val headBase: Long)
+
+    private class SharedPcmSession(
+        val gen: Long,
+        val epoch: Long,
+        @Volatile var handle: Long,
+        val track: AudioTrack,
+        val sampleRate: Int,
+        val channels: Int,
+        val totalFrames: Long,
+        initialSeekBaseFrame: Long,
+        initialHeadBase: Long = 0L
+    ) {
+        val ioLock = Any()
+        val closed = AtomicBoolean(false)
+        val positionBase = AtomicReference(PcmPositionBase(initialSeekBaseFrame, initialHeadBase))
+        val currentFrame = AtomicLong(initialSeekBaseFrame)
+        @Volatile var job: Job? = null
     }
 
     private val _playbackState = MutableStateFlow(PlaybackState())
@@ -74,25 +98,14 @@ class BitPerfectPlayer(private val driver: UsbAudioDriver) {
     private var sharedMediaPlayer: MediaPlayer? = null
     @Volatile
     private var sharedEqualizer: Equalizer? = null
-    private val sharedPcmIoLock = Any()
     @Volatile
-    private var sharedPcmHandle: Long = 0L
-    @Volatile
-    private var sharedAudioTrack: AudioTrack? = null
-    @Volatile
-    private var sharedPcmJob: Job? = null
-    @Volatile
-    private var sharedPcmSampleRate: Int = 44100
-    @Volatile
-    private var sharedPcmChannels: Int = 2
-    @Volatile
-    private var sharedPcmTotalFrames: Long = 0L
+    private var activePcmSession: SharedPcmSession? = null
     private val sharedPcmGen = AtomicLong(0L)
     private val sharedPcmSeekGen = AtomicLong(0L)
-    private val sharedPcmSeekBaseFrame = AtomicLong(0L)
-    private val sharedPcmHeadBase = AtomicLong(0L)
-    private val sharedPcmCurrentFrame = AtomicLong(0L)
     private val sharedPcmPaused = AtomicBoolean(false)
+    private val pauseGateLock = Any()
+    @Volatile
+    private var pauseResumeSignal: CompletableDeferred<Unit>? = null
     @Volatile
     private var lastSharedSeekElapsedMs: Long = 0L
     @Volatile
@@ -134,6 +147,7 @@ class BitPerfectPlayer(private val driver: UsbAudioDriver) {
     private var queuedTempWavFile: File? = null
 
     private val focusLock = Any()
+    private val focusGen = AtomicLong(0L)
     private val focusHandler = Handler(Looper.getMainLooper())
     private var audioFocusRequest: AudioFocusRequest? = null
     @Volatile
@@ -143,10 +157,23 @@ class BitPerfectPlayer(private val driver: UsbAudioDriver) {
     @Volatile
     private var focusDuckFactor: Float = 1.0f
 
+    init {
+        AudioFocusCoordinator.registerPlayer(this)
+    }
+
+    private fun isFocusStillValid(): Boolean =
+        (appContext == null) || synchronized(focusLock) { hasAudioFocus }
+
+    internal fun requestFocusFromCoordinator(): Boolean =
+        ensureAudioFocus() == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+
     private val audioFocusChangeListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
         when (focusChange) {
             AudioManager.AUDIOFOCUS_GAIN -> {
-                synchronized(focusLock) { hasAudioFocus = true }
+                synchronized(focusLock) {
+                    focusGen.incrementAndGet()
+                    hasAudioFocus = true
+                }
                 val wasDucked = focusDuckFactor < 1.0f
                 focusDuckFactor = 1.0f
                 if (wasDucked) {
@@ -169,7 +196,10 @@ class BitPerfectPlayer(private val driver: UsbAudioDriver) {
                 android.util.Log.i(TAG, "BitPerfectPlayer: AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> ducking to 25%")
             }
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
-                synchronized(focusLock) { hasAudioFocus = false }
+                synchronized(focusLock) {
+                    focusGen.incrementAndGet()
+                    hasAudioFocus = false
+                }
                 if (_playbackState.value.status == PlayerStatus.PLAYING) {
                     pausedByFocusLoss = true
                     android.util.Log.i(TAG, "BitPerfectPlayer: AUDIOFOCUS_LOSS_TRANSIENT -> pausing (will resume)")
@@ -177,7 +207,10 @@ class BitPerfectPlayer(private val driver: UsbAudioDriver) {
                 }
             }
             AudioManager.AUDIOFOCUS_LOSS -> {
-                synchronized(focusLock) { hasAudioFocus = false }
+                synchronized(focusLock) {
+                    focusGen.incrementAndGet()
+                    hasAudioFocus = false
+                }
                 pausedByFocusLoss = false
                 focusDuckFactor = 1.0f
                 if (_playbackState.value.status == PlayerStatus.PLAYING) {
@@ -198,11 +231,13 @@ class BitPerfectPlayer(private val driver: UsbAudioDriver) {
         val ctx = appContext ?: return AudioManager.AUDIOFOCUS_REQUEST_GRANTED
         val am = ctx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
             ?: return AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+        val myFocusGen: Long
         val req: AudioFocusRequest = synchronized(focusLock) {
             if (hasAudioFocus) {
                 focusDuckFactor = 1.0f
                 return AudioManager.AUDIOFOCUS_REQUEST_GRANTED
             }
+            myFocusGen = focusGen.incrementAndGet()
             audioFocusRequest ?: AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
                 .setAudioAttributes(
                     AudioAttributes.Builder()
@@ -216,17 +251,38 @@ class BitPerfectPlayer(private val driver: UsbAudioDriver) {
                 .build()
                 .also { audioFocusRequest = it }
         }
+        // Suppress CallAudioHandler and yield any duplicate handler focus request BEFORE requesting.
+        AudioFocusCoordinator.onPlayerRequestingFocus()
         // Perform Binder IPC outside focusLock to avoid lock contention or deadlock with listener callbacks.
         return try {
             val res = am.requestAudioFocus(req)
-            synchronized(focusLock) {
-                hasAudioFocus = (res == AudioManager.AUDIOFOCUS_REQUEST_GRANTED)
-                if (hasAudioFocus) {
-                    focusDuckFactor = 1.0f
+            var abandonStaleGrant = false
+            val effectiveRes = synchronized(focusLock) {
+                if (myFocusGen == focusGen.get()) {
+                    hasAudioFocus = (res == AudioManager.AUDIOFOCUS_REQUEST_GRANTED)
+                    if (hasAudioFocus) {
+                        focusDuckFactor = 1.0f
+                    }
+                    res
+                } else {
+                    // A concurrent AUDIOFOCUS_LOSS or abandonAudioFocus() ran while requestAudioFocus was in flight.
+                    android.util.Log.i(TAG, "BitPerfectPlayer: requestAudioFocus result=$res superseded by concurrent focus event/abandon")
+                    if (!hasAudioFocus && res == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+                        abandonStaleGrant = true
+                        AudioManager.AUDIOFOCUS_REQUEST_FAILED
+                    } else {
+                        res
+                    }
                 }
             }
-            android.util.Log.i(TAG, "BitPerfectPlayer: requestAudioFocus result=$res")
-            res
+            if (abandonStaleGrant) {
+                try {
+                    am.abandonAudioFocusRequest(req)
+                } catch (_: Exception) {
+                }
+            }
+            android.util.Log.i(TAG, "BitPerfectPlayer: requestAudioFocus result=$effectiveRes")
+            effectiveRes
         } catch (e: Exception) {
             android.util.Log.w(TAG, "BitPerfectPlayer: requestAudioFocus failed: ${e.message}")
             AudioManager.AUDIOFOCUS_REQUEST_GRANTED
@@ -237,6 +293,7 @@ class BitPerfectPlayer(private val driver: UsbAudioDriver) {
         val ctx = appContext ?: return
         val am = ctx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
         val req: AudioFocusRequest = synchronized(focusLock) {
+            focusGen.incrementAndGet()
             hasAudioFocus = false
             focusDuckFactor = 1.0f
             audioFocusRequest ?: return
@@ -390,62 +447,132 @@ class BitPerfectPlayer(private val driver: UsbAudioDriver) {
         }
     }
 
-    private fun hasActiveSharedPlayer(): Boolean =
-        synchronized(sharedPlayerLock) { sharedMediaPlayer != null || sharedAudioTrack != null }
+    private fun setSharedPcmPaused(paused: Boolean) {
+        sharedPcmPaused.set(paused)
+        val toComplete: CompletableDeferred<Unit>?
+        synchronized(pauseGateLock) {
+            if (paused) {
+                if (pauseResumeSignal == null) {
+                    pauseResumeSignal = CompletableDeferred()
+                }
+                toComplete = null
+            } else {
+                toComplete = pauseResumeSignal
+                pauseResumeSignal = null
+            }
+        }
+        toComplete?.complete(Unit)
+    }
 
-    private fun releaseSharedPlayer() {
+    private fun wakeSharedPcmWaiters() {
+        val toComplete = synchronized(pauseGateLock) {
+            val s = pauseResumeSignal
+            pauseResumeSignal = null
+            s
+        }
+        toComplete?.complete(Unit)
+    }
+
+    private suspend fun awaitSharedPcmUnpaused(session: SharedPcmSession) {
+        while (sharedPcmPaused.get() &&
+            !session.closed.get() &&
+            session.gen == sharedPcmGen.get() &&
+            session.epoch == playbackEpoch.get() &&
+            !isReleased
+        ) {
+            val signal = synchronized(pauseGateLock) {
+                if (!sharedPcmPaused.get() ||
+                    session.closed.get() ||
+                    session.gen != sharedPcmGen.get() ||
+                    session.epoch != playbackEpoch.get() ||
+                    isReleased
+                ) {
+                    null
+                } else {
+                    pauseResumeSignal ?: CompletableDeferred<Unit>().also { pauseResumeSignal = it }
+                }
+            } ?: break
+            signal.await()
+        }
+    }
+
+    private fun closePcmSession(session: SharedPcmSession) {
+        if (!session.closed.compareAndSet(false, true)) return
+        val handleToClose: Long
+        synchronized(session.ioLock) {
+            handleToClose = session.handle
+            session.handle = 0L
+            try {
+                if (session.track.state == AudioTrack.STATE_INITIALIZED &&
+                    session.track.playState == AudioTrack.PLAYSTATE_PLAYING
+                ) {
+                    session.track.pause()
+                }
+                session.track.flush()
+            } catch (_: Exception) {
+            }
+            try {
+                session.track.release()
+            } catch (_: Exception) {
+            }
+        }
+        if (handleToClose != 0L) {
+            driver.sharedPcmClose(handleToClose)
+        }
+    }
+
+    private fun hasActiveSharedPlayer(): Boolean =
+        synchronized(sharedPlayerLock) { sharedMediaPlayer != null || activePcmSession != null }
+
+    private fun releaseSharedPlayer(forceSync: Boolean = false) {
         val mp: MediaPlayer?
         val eq: Equalizer?
-        val track: AudioTrack?
+        val session: SharedPcmSession?
         val job: Job?
-        val handle: Long
         sharedPcmGen.incrementAndGet()
-        sharedPcmPaused.set(true)
+        setSharedPcmPaused(true)
+        wakeSharedPcmWaiters()
         synchronized(sharedPlayerLock) {
             eq = sharedEqualizer
             sharedEqualizer = null
             mp = sharedMediaPlayer
             sharedMediaPlayer = null
-            track = sharedAudioTrack
-            sharedAudioTrack = null
-            job = sharedPcmJob
-            sharedPcmJob = null
+            session = activePcmSession
+            activePcmSession = null
+            job = session?.job
+            session?.job = null
         }
         try {
             job?.cancel()
         } catch (_: Exception) {
         }
-        try {
-            eq?.release()
-        } catch (_: Exception) {
-        }
-        if (track != null) {
+        if (eq == null && mp == null && session == null) return
+
+        val cleanup = {
             try {
-                if (track.playState == AudioTrack.PLAYSTATE_PLAYING) track.pause()
-                track.flush()
+                eq?.release()
             } catch (_: Exception) {
             }
-            try {
-                track.release()
-            } catch (_: Exception) {
+            if (session != null) {
+                closePcmSession(session)
+            }
+            if (mp != null) {
+                try {
+                    if (mp.isPlaying) mp.stop()
+                } catch (_: Exception) {
+                }
+                try {
+                    mp.release()
+                } catch (_: Exception) {
+                }
             }
         }
-        synchronized(sharedPcmIoLock) {
-            handle = sharedPcmHandle
-            sharedPcmHandle = 0L
-        }
-        if (handle != 0L) {
-            driver.sharedPcmClose(handle)
-        }
-        if (mp != null) {
-            try {
-                if (mp.isPlaying) mp.stop()
-            } catch (_: Exception) {
-            }
-            try {
-                mp.release()
-            } catch (_: Exception) {
-            }
+
+        // Avoid blocking the Main thread on Binder IPC (AudioTrack.release / MediaPlayer.stop / Equalizer.release).
+        if (!forceSync && Looper.myLooper() == Looper.getMainLooper() && !isReleased) {
+            playerScope.launch(Dispatchers.IO) { cleanup() }
+        } else {
+            cleanup()
         }
     }
 
@@ -530,24 +657,34 @@ class BitPerfectPlayer(private val driver: UsbAudioDriver) {
     private val operationMutex = Mutex()
 
     private fun currentSharedFrame(meta: FlacMetadata?, fallback: Long): Long {
-        val track = synchronized(sharedPlayerLock) { sharedAudioTrack }
-        if (track != null) {
-            return try {
-                val headNow = track.playbackHeadPosition.toLong() and 0xFFFFFFFFL
-                val headBase = sharedPcmHeadBase.get()
-                val delta = if (headNow >= headBase) {
-                    headNow - headBase
+        val session = synchronized(sharedPlayerLock) { activePcmSession }
+        if (session != null) {
+            if (session.closed.get()) return session.currentFrame.get().coerceAtLeast(fallback)
+            return synchronized(session.ioLock) {
+                if (session.closed.get()) {
+                    session.currentFrame.get().coerceAtLeast(fallback)
                 } else {
-                    sharedPcmHeadBase.set(0L)
-                    headNow
+                    try {
+                        val headNow = session.track.playbackHeadPosition.toLong() and 0xFFFFFFFFL
+                        var base = session.positionBase.get()
+                        val delta = if (headNow >= base.headBase) {
+                            headNow - base.headBase
+                        } else {
+                            // Head wrapped or reset: atomically anchor seekBaseFrame with headBase=0.
+                            val updated = PcmPositionBase(base.seekBaseFrame, 0L)
+                            session.positionBase.compareAndSet(base, updated)
+                            base = session.positionBase.get()
+                            headNow
+                        }
+                        val frame = (base.seekBaseFrame + delta).coerceAtLeast(0L)
+                        val maxF = session.totalFrames
+                        val clamped = if (maxF > 0L) frame.coerceAtMost(maxF) else frame
+                        session.currentFrame.set(clamped)
+                        clamped
+                    } catch (_: Exception) {
+                        session.currentFrame.get().coerceAtLeast(fallback)
+                    }
                 }
-                val frame = (sharedPcmSeekBaseFrame.get() + delta).coerceAtLeast(0L)
-                val maxF = sharedPcmTotalFrames
-                val clamped = if (maxF > 0L) frame.coerceAtMost(maxF) else frame
-                sharedPcmCurrentFrame.set(clamped)
-                clamped
-            } catch (_: Exception) {
-                sharedPcmCurrentFrame.get().coerceAtLeast(fallback)
             }
         }
         val mp = synchronized(sharedPlayerLock) { sharedMediaPlayer } ?: return fallback
@@ -599,6 +736,7 @@ class BitPerfectPlayer(private val driver: UsbAudioDriver) {
         }
 
         playbackEpoch.incrementAndGet()
+        pausedByFocusLoss = false
         stopProgressTicker()
         releaseSharedPlayer()
 
@@ -727,7 +865,7 @@ class BitPerfectPlayer(private val driver: UsbAudioDriver) {
             maxOf(driver.getCurrentFrame(), stateBefore.currentFrame)
         }
 
-        playbackEpoch.incrementAndGet()
+        val myEpoch = playbackEpoch.incrementAndGet()
         pausedByFocusLoss = false
         abandonAudioFocus()
         stopProgressTicker()
@@ -746,7 +884,9 @@ class BitPerfectPlayer(private val driver: UsbAudioDriver) {
         playerScope.launch(Dispatchers.IO) {
             try {
                 operationMutex.withLock {
-                    driver.closeDevice()
+                    if (myEpoch == playbackEpoch.get()) {
+                        driver.closeDevice()
+                    }
                 }
             } catch (_: Exception) {
             }
@@ -760,28 +900,33 @@ class BitPerfectPlayer(private val driver: UsbAudioDriver) {
         } else {
             stateBefore.currentFrame
         }
-        playbackEpoch.incrementAndGet()
+        val myEpoch = playbackEpoch.incrementAndGet()
+        pausedByFocusLoss = false
         stopProgressTicker()
         releaseSharedPlayer()
         withContext(Dispatchers.Main) {
-            _playbackState.update { state ->
-                val meta = state.metadata
-                state.copy(
-                    status = if (meta != null) PlayerStatus.PAUSED else PlayerStatus.DAC_CONNECTED,
-                    currentFrame = cur,
-                    metadata = meta?.copy(currentFrame = cur),
-                    isBitPerfectLocked = false,
-                    dacOutputDescription = "Released to Android OS (System Audio Active)"
-                )
+            if (myEpoch == playbackEpoch.get()) {
+                _playbackState.update { state ->
+                    val meta = state.metadata
+                    state.copy(
+                        status = if (meta != null) PlayerStatus.PAUSED else PlayerStatus.DAC_CONNECTED,
+                        currentFrame = cur,
+                        metadata = meta?.copy(currentFrame = cur),
+                        isBitPerfectLocked = false,
+                        dacOutputDescription = "Released to Android OS (System Audio Active)"
+                    )
+                }
             }
         }
         withContext(Dispatchers.IO) {
             try {
                 withTimeout(8000L) {
                     operationMutex.withLock {
-                        driver.pausePlayback()
-                        driver.closeDevice()
-                        android.util.Log.i(TAG, "BitPerfectPlayer: pauseAndReleaseUsbToAndroid completed, driver closed and interfaces released")
+                        if (myEpoch == playbackEpoch.get()) {
+                            driver.pausePlayback()
+                            driver.closeDevice()
+                            android.util.Log.i(TAG, "BitPerfectPlayer: pauseAndReleaseUsbToAndroid completed, driver closed and interfaces released")
+                        }
                     }
                 }
             } catch (e: Exception) {
@@ -799,7 +944,8 @@ class BitPerfectPlayer(private val driver: UsbAudioDriver) {
     }
 
     fun releaseExclusiveControl() {
-        playbackEpoch.incrementAndGet()
+        val myEpoch = playbackEpoch.incrementAndGet()
+        pausedByFocusLoss = false
         val savedFrame = _playbackState.value.currentFrame
         stopProgressTicker()
         releaseSharedPlayer()
@@ -821,8 +967,10 @@ class BitPerfectPlayer(private val driver: UsbAudioDriver) {
             try {
                 withTimeout(8000L) {
                     operationMutex.withLock {
-                        driver.pausePlayback()
-                        driver.closeDevice()
+                        if (myEpoch == playbackEpoch.get()) {
+                            driver.pausePlayback()
+                            driver.closeDevice()
+                        }
                     }
                 }
             } catch (e: Exception) {
@@ -928,6 +1076,7 @@ class BitPerfectPlayer(private val driver: UsbAudioDriver) {
     fun loadTrack(context: Context, uri: Uri): Boolean {
         if (isReleased) return false
         val myEpoch = playbackEpoch.incrementAndGet()
+        pausedByFocusLoss = false
         stopProgressTicker()
         releaseSharedPlayer()
         isNativeStreamLoaded = false
@@ -1123,6 +1272,7 @@ class BitPerfectPlayer(private val driver: UsbAudioDriver) {
     fun loadTrack(path: String): Boolean {
         if (isReleased) return false
         val myEpoch = playbackEpoch.incrementAndGet()
+        pausedByFocusLoss = false
         stopProgressTicker()
         releaseSharedPlayer()
         isNativeStreamLoaded = false
@@ -1501,14 +1651,18 @@ class BitPerfectPlayer(private val driver: UsbAudioDriver) {
             var sawInputEos = false
             var sawOutputEos = false
             var hitCap = false
+            var eosStallCount = 0
+            var preEosIdleCount = 0
 
             while (!sawOutputEos && totalPcmBytes < MAX_DECODED_WAV_BYTES) {
                 if (isCancelled() || isReleased) {
                     return null
                 }
+                var madeProgress = false
                 if (!sawInputEos) {
                     val inIdx = codec.dequeueInputBuffer(10_000)
                     if (inIdx >= 0) {
+                        madeProgress = true
                         val inBuf = codec.getInputBuffer(inIdx)
                         if (inBuf != null) {
                             val size = extractor.readSampleData(inBuf, 0)
@@ -1527,6 +1681,7 @@ class BitPerfectPlayer(private val driver: UsbAudioDriver) {
                 val outIdx = codec.dequeueOutputBuffer(info, 10_000)
                 when {
                     outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                        madeProgress = true
                         val outFmt = codec.outputFormat
                         if (outFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
                             sampleRate = outFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE).coerceAtLeast(8000)
@@ -1539,6 +1694,7 @@ class BitPerfectPlayer(private val driver: UsbAudioDriver) {
                         }
                     }
                     outIdx >= 0 -> {
+                        madeProgress = true
                         val outBuf = codec.getOutputBuffer(outIdx)
                         if (outBuf != null && info.size > 0) {
                             if (targetBits == 0) {
@@ -1572,6 +1728,18 @@ class BitPerfectPlayer(private val driver: UsbAudioDriver) {
                             sawOutputEos = true
                         }
                     }
+                }
+                if (madeProgress) {
+                    eosStallCount = 0
+                    preEosIdleCount = 0
+                } else if (sawInputEos) {
+                    if (++eosStallCount >= MAX_EOS_STALL_ITERATIONS) {
+                        android.util.Log.w(TAG, "decodeAudioToWav: EOS stall cap hit ($eosStallCount idle iterations); finalizing output")
+                        break
+                    }
+                } else if (++preEosIdleCount >= MAX_PRE_EOS_IDLE_ITERATIONS) {
+                    android.util.Log.w(TAG, "decodeAudioToWav: decoder stalled before EOS ($preEosIdleCount idle iterations); aborting")
+                    break
                 }
             }
 
@@ -1674,7 +1842,7 @@ class BitPerfectPlayer(private val driver: UsbAudioDriver) {
             try {
                 withTimeout(10000L) {
                     operationMutex.withLock {
-                        if (myEpoch != playbackEpoch.get() || !isUsingNativeDac()) {
+                        if (myEpoch != playbackEpoch.get() || !isFocusStillValid() || !isUsingNativeDac()) {
                             aborted = true
                             return@withLock
                         }
@@ -1686,6 +1854,10 @@ class BitPerfectPlayer(private val driver: UsbAudioDriver) {
                                 val reopened = driver.openDevice(activeFd, rawDesc, dac.vendorId, dac.productId)
                                 android.util.Log.i(TAG, "BitPerfectPlayer.play: re-opened device returned $reopened")
                             }
+                        }
+                        if (myEpoch != playbackEpoch.get() || !isFocusStillValid()) {
+                            aborted = true
+                            return@withLock
                         }
                         val resumeFrame = _playbackState.value.currentFrame.coerceAtLeast(0L)
                         if (resumeFrame > 0L) {
@@ -1700,9 +1872,18 @@ class BitPerfectPlayer(private val driver: UsbAudioDriver) {
                             driver.setVolume(1.0f, isHardware = false)
                         }
                         driver.setBufferPreset(bufferPreset)
+                        if (myEpoch != playbackEpoch.get() || !isFocusStillValid()) {
+                            aborted = true
+                            return@withLock
+                        }
                         started = driver.startPlayback()
                         android.util.Log.i(TAG, "BitPerfectPlayer.play: driver.startPlayback returned $started")
                         if (started) {
+                            if (myEpoch != playbackEpoch.get() || !isFocusStillValid()) {
+                                driver.stopPlayback()
+                                aborted = true
+                                return@withLock
+                            }
                             driver.setRepeat(isRepeatEnabled)
                         } else {
                             driver.stopPlayback()
@@ -1711,7 +1892,18 @@ class BitPerfectPlayer(private val driver: UsbAudioDriver) {
                 }
                 if (aborted) return@launch
                 withContext(Dispatchers.Main) {
-                    if (myEpoch != playbackEpoch.get()) return@withContext
+                    if (myEpoch != playbackEpoch.get() || !isFocusStillValid()) {
+                        if (started && myEpoch == playbackEpoch.get()) {
+                            playerScope.launch(Dispatchers.IO) {
+                                operationMutex.withLock {
+                                    if (myEpoch == playbackEpoch.get() && !isFocusStillValid()) {
+                                        driver.pausePlayback()
+                                    }
+                                }
+                            }
+                        }
+                        return@withContext
+                    }
                     if (started) {
                         _playbackState.update { state ->
                             state.copy(
@@ -1751,6 +1943,7 @@ class BitPerfectPlayer(private val driver: UsbAudioDriver) {
     }
 
     private fun tryStartSharedNativePcm(myEpoch: Long, uri: Uri?, ctx: Context?, path: String?): Boolean {
+        if (myEpoch != playbackEpoch.get() || isReleased || !isFocusStillValid()) return true
         val rawFd = try {
             val pfd = when {
                 uri != null && ctx != null -> ctx.contentResolver.openFileDescriptor(uri, "r")
@@ -1763,7 +1956,7 @@ class BitPerfectPlayer(private val driver: UsbAudioDriver) {
         }
         val handle = driver.sharedPcmOpenFd(rawFd)
         if (handle == 0L) return false
-        if (myEpoch != playbackEpoch.get() || isReleased) {
+        if (myEpoch != playbackEpoch.get() || isReleased || !isFocusStillValid()) {
             driver.sharedPcmClose(handle)
             return true
         }
@@ -1779,7 +1972,7 @@ class BitPerfectPlayer(private val driver: UsbAudioDriver) {
             driver.sharedPcmClose(handle)
             return false
         }
-        if (myEpoch != playbackEpoch.get() || isReleased) {
+        if (myEpoch != playbackEpoch.get() || isReleased || !isFocusStillValid()) {
             driver.sharedPcmClose(handle)
             return true
         }
@@ -1821,50 +2014,66 @@ class BitPerfectPlayer(private val driver: UsbAudioDriver) {
             return false
         }
 
+        // Compute initial seek into local variables ONLY — do not mutate shared state before publish!
         val initialFrame = _playbackState.value.currentFrame.coerceAtLeast(0L)
+        var initSeekBaseFrame = 0L
+        var initSeekElapsedMs = 0L
+        var initSeekTargetMs = 0L
         if (initialFrame > 0L) {
-            lastSharedSeekElapsedMs = SystemClock.elapsedRealtime()
-            lastSharedSeekTargetMs = (initialFrame * 1000L / sr)
-            if (driver.sharedPcmSeek(handle, initialFrame) != 0) {
-                sharedPcmSeekBaseFrame.set(0L)
-                sharedPcmCurrentFrame.set(0L)
-            } else {
-                sharedPcmSeekBaseFrame.set(initialFrame)
-                sharedPcmCurrentFrame.set(initialFrame)
-            }
-        } else {
-            sharedPcmSeekBaseFrame.set(0L)
-            sharedPcmCurrentFrame.set(0L)
+            initSeekElapsedMs = SystemClock.elapsedRealtime()
+            initSeekTargetMs = (initialFrame * 1000L / sr)
+            initSeekBaseFrame = if (driver.sharedPcmSeek(handle, initialFrame) == 0) initialFrame else 0L
         }
-        sharedPcmHeadBase.set(0L)
-        sharedPcmSampleRate = sr
-        sharedPcmChannels = ch
-        sharedPcmTotalFrames = totalFrames
 
-        if (myEpoch != playbackEpoch.get() || isReleased) {
+        if (myEpoch != playbackEpoch.get() || isReleased || !isFocusStillValid()) {
             try { track.release() } catch (_: Exception) {}
             driver.sharedPcmClose(handle)
             return true
         }
 
-        releaseSharedPlayer()
-        if (myEpoch != playbackEpoch.get() || isReleased) {
+        releaseSharedPlayer(forceSync = true)
+        if (myEpoch != playbackEpoch.get() || isReleased || !isFocusStillValid()) {
             try { track.release() } catch (_: Exception) {}
             driver.sharedPcmClose(handle)
             return true
         }
-        sharedPcmPaused.set(false)
+
         val myGen = sharedPcmGen.incrementAndGet()
-        synchronized(sharedPcmIoLock) {
-            sharedPcmHandle = handle
+        val session = SharedPcmSession(
+            gen = myGen,
+            epoch = myEpoch,
+            handle = handle,
+            track = track,
+            sampleRate = sr,
+            channels = ch,
+            totalFrames = totalFrames,
+            initialSeekBaseFrame = initSeekBaseFrame,
+            initialHeadBase = 0L
+        )
+        val published = synchronized(sharedPlayerLock) {
+            if (myEpoch != playbackEpoch.get() || isReleased || !isFocusStillValid() || myGen != sharedPcmGen.get()) {
+                false
+            } else {
+                activePcmSession = session
+                true
+            }
         }
-        synchronized(sharedPlayerLock) {
-            sharedAudioTrack = track
+        if (!published) {
+            closePcmSession(session)
+            return true
+        }
+        if (initSeekElapsedMs > 0L) {
+            lastSharedSeekElapsedMs = initSeekElapsedMs
+            lastSharedSeekTargetMs = initSeekTargetMs
         }
         applySharedEqualizer(track.audioSessionId)
         if (playbackSpeed != 1.0f) {
             try {
-                track.playbackParams = track.playbackParams.setSpeed(playbackSpeed)
+                synchronized(session.ioLock) {
+                    if (!session.closed.get()) {
+                        track.playbackParams = track.playbackParams.setSpeed(playbackSpeed)
+                    }
+                }
             } catch (_: Exception) {
             }
         }
@@ -1873,8 +2082,29 @@ class BitPerfectPlayer(private val driver: UsbAudioDriver) {
         } else {
             "Shared Audio (Standard Android System Output)"
         }
+        val started = synchronized(session.ioLock) {
+            if (session.closed.get() || myEpoch != playbackEpoch.get() || !isFocusStillValid()) {
+                false
+            } else {
+                try {
+                    track.play()
+                    true
+                } catch (e: Exception) {
+                    android.util.Log.e(TAG, "Shared AudioTrack.play failed: ${e.message}")
+                    false
+                }
+            }
+        }
+        if (!started) {
+            synchronized(sharedPlayerLock) {
+                if (activePcmSession === session) activePcmSession = null
+            }
+            closePcmSession(session)
+            return true
+        }
+        setSharedPcmPaused(false)
         _playbackState.update { state ->
-            if (myEpoch != playbackEpoch.get()) state
+            if (myEpoch != playbackEpoch.get() || !isFocusStillValid()) state
             else state.copy(
                 status = PlayerStatus.PLAYING,
                 isBitPerfectLocked = false,
@@ -1882,64 +2112,54 @@ class BitPerfectPlayer(private val driver: UsbAudioDriver) {
                 dacOutputDescription = desc
             )
         }
-        track.play()
         startProgressTicker()
 
         val chunkFrames = 1024
         val frameBytes = ch * 2
         val pcmBuf = ByteArray(chunkFrames * frameBytes)
         val job = playerScope.launch(Dispatchers.IO) {
+            var pendingOff = 0
+            var pendingLen = 0
+            var pendingSeekToken = -1L
             try {
-                while (isActive && myGen == sharedPcmGen.get() && myEpoch == playbackEpoch.get()) {
+                while (isActive && !session.closed.get() && myGen == sharedPcmGen.get() && myEpoch == playbackEpoch.get()) {
                     if (sharedPcmPaused.get()) {
-                        delay(20L)
+                        awaitSharedPcmUnpaused(session)
                         continue
                     }
+
                     val seekToken = sharedPcmSeekGen.get()
-                    val framesRead = synchronized(sharedPcmIoLock) {
-                        val h = sharedPcmHandle
-                        if (h == 0L || myGen != sharedPcmGen.get() || sharedPcmPaused.get()) -2
-                        else driver.sharedPcmReadPcm16(h, pcmBuf, chunkFrames)
+                    if (seekToken != pendingSeekToken) {
+                        // A seek happened while paused or streaming — drop any stale partial chunk.
+                        pendingOff = 0
+                        pendingLen = 0
                     }
-                    if (framesRead == -2) continue
-                    if (seekToken != sharedPcmSeekGen.get()) continue
-                    if (framesRead > 0) {
-                        val byteCount = framesRead * frameBytes
-                        val swVol = (if (isHardwareVolume) 1.0f else currentSwVolumeFraction) * focusDuckFactor
-                        val gainL = (if (channelBalance <= 0f) 1.0f else 1.0f - channelBalance) * swVol
-                        val gainR = (if (channelBalance >= 0f) 1.0f else 1.0f + channelBalance) * swVol
-                        if (gainL != 1.0f || gainR != 1.0f) {
-                            var i = 0
-                            while (i + 1 < byteCount) {
-                                val s = ((pcmBuf[i].toInt() and 0xFF) or (pcmBuf[i + 1].toInt() shl 8)).toShort()
-                                val g = if (ch == 2 && ((i / 2) and 1) == 1) gainR else gainL
-                                val scaled = (s * g).toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
-                                pcmBuf[i] = (scaled and 0xFF).toByte()
-                                pcmBuf[i + 1] = ((scaled shr 8) and 0xFF).toByte()
-                                i += 2
-                            }
-                        }
-                        var off = 0
-                        var writeErrorCode = 0
-                        while (off < byteCount && isActive && myGen == sharedPcmGen.get() &&
-                            !sharedPcmPaused.get() && seekToken == sharedPcmSeekGen.get()
-                        ) {
-                            val written = track.write(pcmBuf, off, byteCount - off, AudioTrack.WRITE_NON_BLOCKING)
-                            if (written > 0) {
-                                off += written
-                            } else if (written == 0) {
-                                delay(10L)
+
+                    if (pendingOff >= pendingLen) {
+                        val framesRead = synchronized(session.ioLock) {
+                            val h = session.handle
+                            if (session.closed.get() || h == 0L || myGen != sharedPcmGen.get() || sharedPcmPaused.get()) {
+                                -2
                             } else {
-                                writeErrorCode = written
-                                break
+                                driver.sharedPcmReadPcm16(h, pcmBuf, chunkFrames)
                             }
                         }
-                        if (writeErrorCode < 0 && !sharedPcmPaused.get() &&
-                            myGen == sharedPcmGen.get() && myEpoch == playbackEpoch.get()
-                        ) {
-                            android.util.Log.e(TAG, "Shared AudioTrack.write failed with code=$writeErrorCode; stopping silent hang")
-                            sharedPcmPaused.set(true)
-                            try { track.pause() } catch (_: Exception) {}
+                        if (framesRead == -2) continue
+                        if (seekToken != sharedPcmSeekGen.get()) {
+                            pendingOff = 0
+                            pendingLen = 0
+                            continue
+                        }
+                        if (framesRead < 0) {
+                            // Read error (-1): do NOT treat as EOF or trigger repeat/auto-skip!
+                            android.util.Log.e(TAG, "Shared native PCM read error (code=$framesRead); stopping cleanly")
+                            setSharedPcmPaused(true)
+                            wakeSharedPcmWaiters()
+                            synchronized(sharedPlayerLock) {
+                                if (activePcmSession === session) activePcmSession = null
+                            }
+                            closePcmSession(session)
+                            abandonAudioFocus()
                             withContext(Dispatchers.Main) {
                                 if (myGen == sharedPcmGen.get() && myEpoch == playbackEpoch.get()) {
                                     stopProgressTicker()
@@ -1947,72 +2167,157 @@ class BitPerfectPlayer(private val driver: UsbAudioDriver) {
                                         state.copy(
                                             status = PlayerStatus.ERROR,
                                             isBitPerfectLocked = false,
-                                            errorMessage = "Audio output interrupted (code $writeErrorCode)"
+                                            errorMessage = "Audio decode read error (code $framesRead)"
                                         )
                                     }
                                 }
                             }
                             break
                         }
-                    } else {
-                        // Natural EOF from native decoder — wait briefly for buffered AudioTrack audio to finish.
-                        val drainStart = SystemClock.elapsedRealtime()
-                        while (isActive && myGen == sharedPcmGen.get() && !sharedPcmPaused.get() &&
-                            seekToken == sharedPcmSeekGen.get() &&
-                            (SystemClock.elapsedRealtime() - drainStart) < 1200L
-                        ) {
-                            val curF = currentSharedFrame(_playbackState.value.metadata, sharedPcmCurrentFrame.get())
-                            if (totalFrames > 0L && curF + (sr / 20) >= totalFrames) break
-                            delay(30L)
-                        }
-                        if (myGen != sharedPcmGen.get() || myEpoch != playbackEpoch.get() ||
-                            sharedPcmPaused.get() || seekToken != sharedPcmSeekGen.get()
-                        ) continue
+                        if (framesRead > 0) {
+                            val byteCount = framesRead * frameBytes
+                            val swVol = (if (isHardwareVolume) 1.0f else currentSwVolumeFraction) * focusDuckFactor
+                            val gainL = (if (channelBalance <= 0f) 1.0f else 1.0f - channelBalance) * swVol
+                            val gainR = (if (channelBalance >= 0f) 1.0f else 1.0f + channelBalance) * swVol
+                            if (gainL != 1.0f || gainR != 1.0f) {
+                                var i = 0
+                                while (i + 1 < byteCount) {
+                                    val s = ((pcmBuf[i].toInt() and 0xFF) or (pcmBuf[i + 1].toInt() shl 8)).toShort()
+                                    val g = if (ch == 2 && ((i / 2) and 1) == 1) gainR else gainL
+                                    val scaled = (s * g).toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+                                    pcmBuf[i] = (scaled and 0xFF).toByte()
+                                    pcmBuf[i + 1] = ((scaled shr 8) and 0xFF).toByte()
+                                    i += 2
+                                }
+                            }
+                            pendingOff = 0
+                            pendingLen = byteCount
+                            pendingSeekToken = seekToken
+                        } else {
+                            // Natural EOF (framesRead == 0) — wait briefly for buffered AudioTrack audio to finish.
+                            val drainStart = SystemClock.elapsedRealtime()
+                            while (isActive && !session.closed.get() && myGen == sharedPcmGen.get() &&
+                                !sharedPcmPaused.get() && seekToken == sharedPcmSeekGen.get() &&
+                                (SystemClock.elapsedRealtime() - drainStart) < 1200L
+                            ) {
+                                val curF = currentSharedFrame(_playbackState.value.metadata, session.currentFrame.get())
+                                if (totalFrames > 0L && curF + (sr / 20) >= totalFrames) break
+                                delay(30L)
+                            }
+                            if (session.closed.get() || myGen != sharedPcmGen.get() || myEpoch != playbackEpoch.get() ||
+                                sharedPcmPaused.get() || seekToken != sharedPcmSeekGen.get()
+                            ) continue
 
-                        val expectedDurMs = if (totalFrames > 0L) (totalFrames * 1000L / sr) else 0L
-                        val sinceSeek = SystemClock.elapsedRealtime() - lastSharedSeekElapsedMs
-                        if (sinceSeek in 0L..1500L && expectedDurMs > 0L && (lastSharedSeekTargetMs + 3000L) < expectedDurMs) {
-                            android.util.Log.w(TAG, "Native shared PCM EOF ${sinceSeek}ms after seek to ${lastSharedSeekTargetMs}ms; pausing instead of skipping")
-                            sharedPcmPaused.set(true)
-                            try { track.pause() } catch (_: Exception) {}
-                            stopProgressTicker()
-                            _playbackState.update { state ->
-                                if (myEpoch != playbackEpoch.get()) state
-                                else state.copy(
-                                    status = PlayerStatus.PAUSED,
-                                    isBitPerfectLocked = false,
-                                    dacOutputDescription = "Phone Audio (End of Valid Stream)"
-                                )
+                            val expectedDurMs = if (totalFrames > 0L) (totalFrames * 1000L / sr) else 0L
+                            val sinceSeek = SystemClock.elapsedRealtime() - lastSharedSeekElapsedMs
+                            if (sinceSeek in 0L..1500L && expectedDurMs > 0L && (lastSharedSeekTargetMs + 3000L) < expectedDurMs) {
+                                android.util.Log.w(TAG, "Native shared PCM EOF ${sinceSeek}ms after seek to ${lastSharedSeekTargetMs}ms; pausing instead of skipping")
+                                setSharedPcmPaused(true)
+                                synchronized(session.ioLock) {
+                                    if (!session.closed.get()) {
+                                        try { track.pause() } catch (_: Exception) {}
+                                    }
+                                }
+                                stopProgressTicker()
+                                _playbackState.update { state ->
+                                    if (myEpoch != playbackEpoch.get()) state
+                                    else state.copy(
+                                        status = PlayerStatus.PAUSED,
+                                        isBitPerfectLocked = false,
+                                        dacOutputDescription = "Phone Audio (End of Valid Stream)"
+                                    )
+                                }
+                                break
+                            }
+
+                            if (isRepeatEnabled) {
+                                var looped = false
+                                synchronized(session.ioLock) {
+                                    val h = session.handle
+                                    if (!session.closed.get() && h != 0L &&
+                                        myGen == sharedPcmGen.get() && myEpoch == playbackEpoch.get()
+                                    ) {
+                                        if (driver.sharedPcmSeek(h, 0L) == 0) {
+                                            val head = try {
+                                                track.playbackHeadPosition.toLong() and 0xFFFFFFFFL
+                                            } catch (_: Exception) {
+                                                0L
+                                            }
+                                            session.positionBase.set(PcmPositionBase(0L, head))
+                                            session.currentFrame.set(0L)
+                                            pendingOff = 0
+                                            pendingLen = 0
+                                            looped = true
+                                        }
+                                    }
+                                }
+                                if (looped) continue
+                                android.util.Log.w(TAG, "Shared native PCM repeat seek failed or stale; stopping cleanly")
+                            }
+                            withContext(Dispatchers.Main) {
+                                if (myGen == sharedPcmGen.get() && myEpoch == playbackEpoch.get()) {
+                                    val endFrame = _playbackState.value.metadata?.totalFrames ?: totalFrames
+                                    if (endFrame > 0L) {
+                                        _playbackState.update { state ->
+                                            state.copy(
+                                                currentFrame = endFrame,
+                                                metadata = state.metadata?.copy(currentFrame = endFrame)
+                                            )
+                                        }
+                                    }
+                                    stopInternal(resetFrame = false, keepAudioFocus = true)
+                                    onTrackCompleted?.invoke()
+                                }
                             }
                             break
                         }
+                    }
 
-                        if (isRepeatEnabled) {
-                            synchronized(sharedPcmIoLock) {
-                                val h = sharedPcmHandle
-                                if (h != 0L) {
-                                    driver.sharedPcmSeek(h, 0L)
-                                    sharedPcmSeekBaseFrame.set(0L)
-                                    sharedPcmCurrentFrame.set(0L)
-                                    val head = try { track.playbackHeadPosition.toLong() and 0xFFFFFFFFL } catch (_: Exception) { 0L }
-                                    sharedPcmHeadBase.set(head)
-                                }
+                    // Drain pending PCM chunk (preserving pendingOff/pendingLen if paused mid-chunk).
+                    var writeErrorCode = 0
+                    while (pendingOff < pendingLen && isActive && !session.closed.get() &&
+                        myGen == sharedPcmGen.get() && !sharedPcmPaused.get() &&
+                        pendingSeekToken == sharedPcmSeekGen.get()
+                    ) {
+                        val written = synchronized(session.ioLock) {
+                            if (session.closed.get() || myGen != sharedPcmGen.get() || sharedPcmPaused.get()) {
+                                0
+                            } else {
+                                track.write(pcmBuf, pendingOff, pendingLen - pendingOff, AudioTrack.WRITE_NON_BLOCKING)
                             }
-                            continue
                         }
+                        if (written > 0) {
+                            pendingOff += written
+                        } else if (written == 0) {
+                            if (!sharedPcmPaused.get() && !session.closed.get()) {
+                                delay(10L)
+                            }
+                        } else {
+                            writeErrorCode = written
+                            break
+                        }
+                    }
+                    if (writeErrorCode < 0 && !session.closed.get() && !sharedPcmPaused.get() &&
+                        myGen == sharedPcmGen.get() && myEpoch == playbackEpoch.get()
+                    ) {
+                        android.util.Log.e(TAG, "Shared AudioTrack.write failed with code=$writeErrorCode; cleaning up")
+                        setSharedPcmPaused(true)
+                        wakeSharedPcmWaiters()
+                        synchronized(sharedPlayerLock) {
+                            if (activePcmSession === session) activePcmSession = null
+                        }
+                        closePcmSession(session)
+                        abandonAudioFocus()
                         withContext(Dispatchers.Main) {
                             if (myGen == sharedPcmGen.get() && myEpoch == playbackEpoch.get()) {
-                                val endFrame = _playbackState.value.metadata?.totalFrames ?: totalFrames
-                                if (endFrame > 0L) {
-                                    _playbackState.update { state ->
-                                        state.copy(
-                                            currentFrame = endFrame,
-                                            metadata = state.metadata?.copy(currentFrame = endFrame)
-                                        )
-                                    }
+                                stopProgressTicker()
+                                _playbackState.update { state ->
+                                    state.copy(
+                                        status = PlayerStatus.ERROR,
+                                        isBitPerfectLocked = false,
+                                        errorMessage = "Audio output interrupted (code $writeErrorCode)"
+                                    )
                                 }
-                                stopInternal(resetFrame = false, keepAudioFocus = true)
-                                onTrackCompleted?.invoke()
                             }
                         }
                         break
@@ -2020,11 +2325,13 @@ class BitPerfectPlayer(private val driver: UsbAudioDriver) {
                 }
             } catch (e: Exception) {
                 android.util.Log.w(TAG, "Shared native PCM loop error: ${e.message}")
+            } finally {
+                wakeSharedPcmWaiters()
             }
         }
         synchronized(sharedPlayerLock) {
-            if (sharedAudioTrack === track) {
-                sharedPcmJob = job
+            if (activePcmSession === session && !session.closed.get()) {
+                session.job = job
             } else {
                 job.cancel()
             }
@@ -2039,11 +2346,11 @@ class BitPerfectPlayer(private val driver: UsbAudioDriver) {
             var preparedMp: MediaPlayer? = null
             try {
                 operationMutex.withLock {
-                    if (myEpoch != playbackEpoch.get()) return@withLock
+                    if (myEpoch != playbackEpoch.get() || !isFocusStillValid()) return@withLock
                     driver.stopPlayback()
                     driver.closeDevice()
                 }
-                if (myEpoch != playbackEpoch.get()) return@launch
+                if (myEpoch != playbackEpoch.get() || !isFocusStillValid()) return@launch
 
                 val uri = currentUri
                 val ctx = appContext
@@ -2129,7 +2436,7 @@ class BitPerfectPlayer(private val driver: UsbAudioDriver) {
                                     )
                                 }
                             }
-                            stopInternal(resetFrame = false)
+                            stopInternal(resetFrame = false, keepAudioFocus = true)
                             onTrackCompleted?.invoke()
                         }
                     }
@@ -2138,13 +2445,15 @@ class BitPerfectPlayer(private val driver: UsbAudioDriver) {
                     android.util.Log.e(TAG, "Shared MediaPlayer error: what=$what extra=$extra")
                     playerScope.launch(Dispatchers.Main) {
                         if (myEpoch != playbackEpoch.get()) return@launch
-                        synchronized(sharedPlayerLock) {
+                        val eqToRelease = synchronized(sharedPlayerLock) {
                             if (sharedMediaPlayer === failedMp) {
-                                sharedEqualizer?.release()
-                                sharedEqualizer = null
                                 sharedMediaPlayer = null
+                                sharedEqualizer.also { sharedEqualizer = null }
+                            } else {
+                                null
                             }
                         }
+                        try { eqToRelease?.release() } catch (_: Exception) {}
                         try { failedMp.release() } catch (_: Exception) {}
                         stopProgressTicker()
                         _playbackState.update { state ->
@@ -2159,7 +2468,7 @@ class BitPerfectPlayer(private val driver: UsbAudioDriver) {
                 }
 
                 mp.prepare()
-                if (myEpoch != playbackEpoch.get()) {
+                if (myEpoch != playbackEpoch.get() || !isFocusStillValid()) {
                     try { mp.release() } catch (_: Exception) {}
                     preparedMp = null
                     return@launch
@@ -2175,12 +2484,17 @@ class BitPerfectPlayer(private val driver: UsbAudioDriver) {
                 }
 
                 withContext(Dispatchers.Main) {
-                    if (myEpoch != playbackEpoch.get()) {
+                    if (myEpoch != playbackEpoch.get() || !isFocusStillValid()) {
                         try { mp.release() } catch (_: Exception) {}
                         preparedMp = null
                         return@withContext
                     }
                     releaseSharedPlayer()
+                    if (myEpoch != playbackEpoch.get() || !isFocusStillValid()) {
+                        try { mp.release() } catch (_: Exception) {}
+                        preparedMp = null
+                        return@withContext
+                    }
                     synchronized(sharedPlayerLock) {
                         sharedMediaPlayer = mp
                     }
@@ -2238,30 +2552,32 @@ class BitPerfectPlayer(private val driver: UsbAudioDriver) {
             abandonAudioFocus()
         }
         val statusIsPlaying = (_playbackState.value.status == PlayerStatus.PLAYING)
-        val pcmTrackActive = try {
-            synchronized(sharedPlayerLock) { sharedAudioTrack != null && !sharedPcmPaused.get() }
-        } catch (_: Exception) {
-            false
+        val pcmTrackActive = synchronized(sharedPlayerLock) {
+            activePcmSession != null && !sharedPcmPaused.get()
         }
+        val mpRef = synchronized(sharedPlayerLock) { sharedMediaPlayer }
         val mpIsPlaying = try {
-            synchronized(sharedPlayerLock) { sharedMediaPlayer?.isPlaying == true }
+            mpRef?.isPlaying == true
         } catch (_: Exception) {
             false
         }
         if (statusIsPlaying || mpIsPlaying || pcmTrackActive) {
             val myEpoch = playbackEpoch.incrementAndGet()
             if (!isUsingNativeDac()) {
-                val track = synchronized(sharedPlayerLock) { sharedAudioTrack }
-                if (track != null) {
-                    sharedPcmPaused.set(true)
-                    try {
-                        if (track.playState == AudioTrack.PLAYSTATE_PLAYING) track.pause()
-                    } catch (_: Exception) {
+                val session = synchronized(sharedPlayerLock) { activePcmSession }
+                if (session != null) {
+                    setSharedPcmPaused(true)
+                    synchronized(session.ioLock) {
+                        if (!session.closed.get()) {
+                            try {
+                                if (session.track.playState == AudioTrack.PLAYSTATE_PLAYING) session.track.pause()
+                            } catch (_: Exception) {
+                            }
+                        }
                     }
                 } else {
-                    val mp = synchronized(sharedPlayerLock) { sharedMediaPlayer }
                     try {
-                        mp?.pause()
+                        mpRef?.pause()
                     } catch (_: Exception) {
                     }
                 }
@@ -2319,13 +2635,12 @@ class BitPerfectPlayer(private val driver: UsbAudioDriver) {
                 return
             }
             pausedByFocusLoss = false
-            val myEpoch = playbackEpoch.get()
+            val myEpoch = playbackEpoch.incrementAndGet()
             if (!isUsingNativeDac()) {
-                val track = synchronized(sharedPlayerLock) { sharedAudioTrack }
-                val pcmJobAlive = synchronized(sharedPlayerLock) { sharedPcmJob?.isActive == true }
-                val pcmHandleAlive = synchronized(sharedPcmIoLock) { sharedPcmHandle != 0L }
-                if (track != null) {
-                    if (!pcmJobAlive || !pcmHandleAlive) {
+                val session = synchronized(sharedPlayerLock) { activePcmSession }
+                if (session != null) {
+                    val pcmAlive = !session.closed.get() && session.handle != 0L && session.job?.isActive == true
+                    if (!pcmAlive) {
                         android.util.Log.w(TAG, "Shared AudioTrack worker no longer active; restarting shared playback")
                         playSharedMode()
                         return
@@ -2337,24 +2652,33 @@ class BitPerfectPlayer(private val driver: UsbAudioDriver) {
                             "Shared Audio (Phone Speaker / Headset)"
                         }
                         // Instant non-blocking resume: buffered PCM and decoder position are already at pause point.
-                        sharedPcmPaused.set(false)
                         _playbackState.update { state ->
-                            state.copy(
+                            if (myEpoch != playbackEpoch.get()) state
+                            else state.copy(
                                 status = PlayerStatus.PLAYING,
                                 isBitPerfectLocked = false,
                                 errorMessage = null,
                                 dacOutputDescription = desc
                             )
                         }
-                        if (track.playState != AudioTrack.PLAYSTATE_PLAYING) {
-                            track.play()
-                        }
-                        if (playbackSpeed != 1.0f) {
-                            try {
-                                track.playbackParams = track.playbackParams.setSpeed(playbackSpeed)
-                            } catch (_: Exception) {
+                        val played = synchronized(session.ioLock) {
+                            if (session.closed.get() || myEpoch != playbackEpoch.get() || !isFocusStillValid()) {
+                                false
+                            } else {
+                                if (session.track.playState != AudioTrack.PLAYSTATE_PLAYING) {
+                                    session.track.play()
+                                }
+                                if (playbackSpeed != 1.0f) {
+                                    try {
+                                        session.track.playbackParams = session.track.playbackParams.setSpeed(playbackSpeed)
+                                    } catch (_: Exception) {
+                                    }
+                                }
+                                true
                             }
                         }
+                        if (!played) return
+                        setSharedPcmPaused(false)
                         startProgressTicker()
                         return
                     } catch (e: Exception) {
@@ -2405,7 +2729,7 @@ class BitPerfectPlayer(private val driver: UsbAudioDriver) {
                 try {
                     withTimeout(8000L) {
                         operationMutex.withLock {
-                            if (myEpoch != playbackEpoch.get() || !isUsingNativeDac()) {
+                            if (myEpoch != playbackEpoch.get() || !isFocusStillValid() || !isUsingNativeDac()) {
                                 aborted = true
                                 return@withLock
                             }
@@ -2418,6 +2742,10 @@ class BitPerfectPlayer(private val driver: UsbAudioDriver) {
                                     driver.openDevice(activeFd, rawDesc, dac.vendorId, dac.productId)
                                 }
                             }
+                            if (myEpoch != playbackEpoch.get() || !isFocusStillValid()) {
+                                aborted = true
+                                return@withLock
+                            }
                             val resumeFrame = _playbackState.value.currentFrame.coerceAtLeast(0L)
                             if (resumeFrame > 0L) {
                                 driver.seek(resumeFrame)
@@ -2429,6 +2757,10 @@ class BitPerfectPlayer(private val driver: UsbAudioDriver) {
                             } else {
                                 driver.setVolume(1.0f, isHardware = false)
                             }
+                            if (myEpoch != playbackEpoch.get() || !isFocusStillValid()) {
+                                aborted = true
+                                return@withLock
+                            }
                             resumed = driver.resumePlayback()
                             if (!resumed) {
                                 driver.setBufferPreset(bufferPreset)
@@ -2437,11 +2769,27 @@ class BitPerfectPlayer(private val driver: UsbAudioDriver) {
                                     driver.setRepeat(isRepeatEnabled)
                                 }
                             }
+                            if (resumed && (myEpoch != playbackEpoch.get() || !isFocusStillValid())) {
+                                driver.pausePlayback()
+                                aborted = true
+                                return@withLock
+                            }
                         }
                     }
                     if (aborted) return@launch
                     withContext(Dispatchers.Main) {
-                        if (myEpoch != playbackEpoch.get()) return@withContext
+                        if (myEpoch != playbackEpoch.get() || !isFocusStillValid()) {
+                            if (resumed && myEpoch == playbackEpoch.get()) {
+                                playerScope.launch(Dispatchers.IO) {
+                                    operationMutex.withLock {
+                                        if (myEpoch == playbackEpoch.get() && !isFocusStillValid()) {
+                                            driver.pausePlayback()
+                                        }
+                                    }
+                                }
+                            }
+                            return@withContext
+                        }
                         if (resumed) {
                             // Set status = PLAYING BEFORE starting progress ticker.
                             _playbackState.update { state ->
@@ -2500,34 +2848,41 @@ class BitPerfectPlayer(private val driver: UsbAudioDriver) {
         if (!isUsingNativeDac()) {
             lastSharedSeekElapsedMs = SystemClock.elapsedRealtime()
             lastSharedSeekTargetMs = seekMs.toLong()
-            val track = synchronized(sharedPlayerLock) { sharedAudioTrack }
-            if (track != null) {
-                val myGen = sharedPcmGen.get()
+            val session = synchronized(sharedPlayerLock) { activePcmSession }
+            if (session != null) {
+                val myGen = session.gen
                 sharedPcmSeekGen.incrementAndGet()
                 // Run flush + native seek off the main thread so rapid scrubbing never freezes the UI.
                 playerScope.launch(Dispatchers.IO) {
-                    val seekOk = synchronized(sharedPcmIoLock) {
-                        if (myEpoch != playbackEpoch.get() || mySeq != seekSeq.get() || myGen != sharedPcmGen.get()) {
+                    val seekOk = synchronized(session.ioLock) {
+                        if (session.closed.get() || myEpoch != playbackEpoch.get() ||
+                            mySeq != seekSeq.get() || myGen != sharedPcmGen.get()
+                        ) {
                             return@synchronized true
                         }
-                        val h = sharedPcmHandle
+                        val h = session.handle
                         if (h != 0L) {
                             val wasPlaying = !sharedPcmPaused.get()
                             try {
-                                track.pause()
-                                track.flush()
+                                session.track.pause()
+                                session.track.flush()
                             } catch (_: Exception) {
                             }
                             val r = driver.sharedPcmSeek(h, safeFrame)
                             if (r == 0) {
-                                sharedPcmSeekBaseFrame.set(safeFrame)
-                                sharedPcmCurrentFrame.set(safeFrame)
-                                val head = try { track.playbackHeadPosition.toLong() and 0xFFFFFFFFL } catch (_: Exception) { 0L }
-                                sharedPcmHeadBase.set(head)
+                                val head = try {
+                                    session.track.playbackHeadPosition.toLong() and 0xFFFFFFFFL
+                                } catch (_: Exception) {
+                                    0L
+                                }
+                                session.positionBase.set(PcmPositionBase(safeFrame, head))
+                                session.currentFrame.set(safeFrame)
                             }
-                            if (wasPlaying && !sharedPcmPaused.get() && myGen == sharedPcmGen.get()) {
+                            if (wasPlaying && !sharedPcmPaused.get() && !session.closed.get() &&
+                                myGen == sharedPcmGen.get()
+                            ) {
                                 try {
-                                    track.play()
+                                    session.track.play()
                                 } catch (_: Exception) {
                                 }
                             }
@@ -2539,10 +2894,9 @@ class BitPerfectPlayer(private val driver: UsbAudioDriver) {
                     }
                 }
             } else {
+                val mp = synchronized(sharedPlayerLock) { sharedMediaPlayer }
                 try {
-                    synchronized(sharedPlayerLock) {
-                        sharedMediaPlayer?.seekTo(seekMs)
-                    }
+                    mp?.seekTo(seekMs)
                 } catch (e: Exception) {
                     android.util.Log.e(TAG, "seekToMs shared player error: ${e.message}")
                 }
@@ -2578,7 +2932,7 @@ class BitPerfectPlayer(private val driver: UsbAudioDriver) {
         if (!keepAudioFocus) {
             abandonAudioFocus()
         }
-        playbackEpoch.incrementAndGet()
+        val myEpoch = playbackEpoch.incrementAndGet()
         stopProgressTicker()
         releaseSharedPlayer()
         _playbackState.update { state ->
@@ -2594,7 +2948,9 @@ class BitPerfectPlayer(private val driver: UsbAudioDriver) {
             try {
                 withTimeout(5000L) {
                     operationMutex.withLock {
-                        driver.stopPlayback()
+                        if (myEpoch == playbackEpoch.get()) {
+                            driver.stopPlayback()
+                        }
                     }
                 }
             } catch (e: Exception) {
@@ -2662,8 +3018,10 @@ class BitPerfectPlayer(private val driver: UsbAudioDriver) {
             }
             playerScope.launch(Dispatchers.IO) {
                 operationMutex.withLock {
-                    driver.stopPlayback()
-                    driver.closeDevice()
+                    if (myEpoch == playbackEpoch.get()) {
+                        driver.stopPlayback()
+                        driver.closeDevice()
+                    }
                 }
                 if (wasPlaying) {
                     withContext(Dispatchers.Main) {
@@ -2681,10 +3039,9 @@ class BitPerfectPlayer(private val driver: UsbAudioDriver) {
             val swVol = (if (isHardwareVolume) 1.0f else currentSwVolumeFraction) * focusDuckFactor
             val l = (if (channelBalance <= 0f) 1.0f else 1.0f - channelBalance) * swVol
             val r = (if (channelBalance >= 0f) 1.0f else 1.0f + channelBalance) * swVol
+            val mp = synchronized(sharedPlayerLock) { sharedMediaPlayer }
             try {
-                synchronized(sharedPlayerLock) {
-                    sharedMediaPlayer?.setVolume(l, r)
-                }
+                mp?.setVolume(l, r)
             } catch (_: Exception) {
             }
         }
@@ -2897,9 +3254,13 @@ class BitPerfectPlayer(private val driver: UsbAudioDriver) {
             }
         }
         try {
-            val track = synchronized(sharedPlayerLock) { sharedAudioTrack }
-            if (track != null && !sharedPcmPaused.get()) {
-                track.playbackParams = track.playbackParams.setSpeed(clamped)
+            val session = synchronized(sharedPlayerLock) { activePcmSession }
+            if (session != null && !sharedPcmPaused.get()) {
+                synchronized(session.ioLock) {
+                    if (!session.closed.get()) {
+                        session.track.playbackParams = session.track.playbackParams.setSpeed(clamped)
+                    }
+                }
             }
             val mp = synchronized(sharedPlayerLock) { sharedMediaPlayer }
             // Only call setPlaybackParams while actively playing; on a paused MediaPlayer it auto-starts playback.
@@ -3152,10 +3513,9 @@ class BitPerfectPlayer(private val driver: UsbAudioDriver) {
                 android.util.Log.w(TAG, "setEqualizerEnabled error: ${e.message}")
             }
         }
+        val eq = synchronized(sharedPlayerLock) { sharedEqualizer }
         try {
-            synchronized(sharedPlayerLock) {
-                sharedEqualizer?.enabled = enabled
-            }
+            eq?.enabled = enabled
         } catch (_: Exception) {
         }
     }
@@ -3236,51 +3596,84 @@ class BitPerfectPlayer(private val driver: UsbAudioDriver) {
     }
 
     private fun applySharedEqualizer(audioSessionId: Int) {
+        val oldEq = synchronized(sharedPlayerLock) {
+            sharedEqualizer.also { sharedEqualizer = null }
+        }
         try {
-            synchronized(sharedPlayerLock) {
-                sharedEqualizer?.release()
-                sharedEqualizer = null
-                if (audioSessionId > 0) {
-                    val eq = Equalizer(0, audioSessionId)
-                    val numBands = eq.numberOfBands
-                    val minLevel = eq.bandLevelRange[0]
-                    val maxLevel = eq.bandLevelRange[1]
-                    eq.enabled = isEqualizerEnabled
-                    if (isEqualizerEnabled) {
-                        val gainsSnapshot = eqBandGains
-                        val preampSnapshot = eqPreampDb
-                        for (i in 0 until numBands.toInt()) {
-                            val mappedIdx = ((i.toFloat() / (numBands - 1).coerceAtLeast(1)) * 9).toInt().coerceIn(0, 9)
-                            val gainDb = gainsSnapshot[mappedIdx] + preampSnapshot
-                            val mb = (gainDb * 100).toInt().coerceIn(minLevel.toInt(), maxLevel.toInt())
-                            eq.setBandLevel(i.toShort(), mb.toShort())
-                        }
-                    }
-                    sharedEqualizer = eq
+            oldEq?.release()
+        } catch (_: Exception) {
+        }
+        if (audioSessionId <= 0 || isReleased) return
+        var newEq: Equalizer? = null
+        try {
+            val eq = Equalizer(0, audioSessionId)
+            newEq = eq
+            val numBands = eq.numberOfBands
+            val minLevel = eq.bandLevelRange[0]
+            val maxLevel = eq.bandLevelRange[1]
+            eq.enabled = isEqualizerEnabled
+            if (isEqualizerEnabled) {
+                val gainsSnapshot = eqBandGains
+                val preampSnapshot = eqPreampDb
+                for (i in 0 until numBands.toInt()) {
+                    val mappedIdx = ((i.toFloat() / (numBands - 1).coerceAtLeast(1)) * 9).toInt().coerceIn(0, 9)
+                    val gainDb = gainsSnapshot[mappedIdx] + preampSnapshot
+                    val mb = (gainDb * 100).toInt().coerceIn(minLevel.toInt(), maxLevel.toInt())
+                    eq.setBandLevel(i.toShort(), mb.toShort())
                 }
             }
+            var supersededEq: Equalizer? = null
+            val published = synchronized(sharedPlayerLock) {
+                if (isReleased || (sharedMediaPlayer == null && activePcmSession == null)) {
+                    false
+                } else {
+                    supersededEq = sharedEqualizer
+                    sharedEqualizer = eq
+                    true
+                }
+            }
+            try { supersededEq?.release() } catch (_: Exception) {}
+            if (!published) {
+                try { eq.release() } catch (_: Exception) {}
+            }
         } catch (e: Exception) {
+            try { newEq?.release() } catch (_: Exception) {}
             android.util.Log.w(TAG, "applySharedEqualizer: ${e.message}")
         }
     }
 
     fun getSpectrumBands(outBands: FloatArray): Boolean {
-        if (outBands.size < 24) return false
-        return if (isUsingNativeDac()) {
-            driver.getSpectrumBands(outBands)
-        } else false
+        if (outBands.size < 24 || !isUsingNativeDac()) return false
+        if (outBands.size == 24) {
+            return driver.getSpectrumBands(outBands)
+        }
+        val nativeBands = FloatArray(24)
+        if (!driver.getSpectrumBands(nativeBands)) return false
+        val dstLast = (outBands.size - 1).coerceAtLeast(1)
+        for (i in outBands.indices) {
+            val pos = (i.toFloat() / dstLast) * 23f
+            val i0 = pos.toInt().coerceIn(0, 23)
+            val i1 = (i0 + 1).coerceAtMost(23)
+            val frac = pos - i0
+            val v0 = nativeBands[i0].let { if (it.isFinite()) it.coerceIn(0f, 1f) else 0f }
+            val v1 = nativeBands[i1].let { if (it.isFinite()) it.coerceIn(0f, 1f) else 0f }
+            outBands[i] = v0 + (v1 - v0) * frac
+        }
+        return true
     }
 
     fun release() {
         isReleased = true
+        AudioFocusCoordinator.unregisterPlayer(this)
         pausedByFocusLoss = false
         abandonAudioFocus()
         playbackEpoch.incrementAndGet()
+        wakeSharedPcmWaiters()
         stopProgressTicker()
-        releaseSharedPlayer()
         val scopeJob = playerScope.coroutineContext[Job]
         playerScope.cancel()
         val finalizeRelease = {
+            releaseSharedPlayer(forceSync = true)
             try {
                 runBlocking(Dispatchers.IO) {
                     withTimeoutOrNull(3000L) {

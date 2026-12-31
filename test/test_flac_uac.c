@@ -302,6 +302,54 @@ static void test_uac2_descriptor_parsing(void) {
     char dump_buf[1024];
     uac_dump_info(&info, dump_buf, sizeof(dump_buf));
     printf("%s\n", dump_buf);
+
+    /* UAC 2.0 High-Speed with bInterval=1, max_packet=512, 4-byte feedback MUST be classified as High-Speed */
+    uint8_t uac2_hs_fb4_desc[] = {
+        0x09, USB_DT_INTERFACE, 0x00, 0x00, 0x00, USB_CLASS_AUDIO, USB_SUBCLASS_AUDIOCONTROL, UAC_VERSION_2, 0x00,
+        0x09, USB_DT_CS_INTERFACE, UAC2_AC_HEADER, 0x00, 0x02, 0x01, 0x11, 0x00, 0x00,
+        0x08, USB_DT_CS_INTERFACE, UAC2_AC_CLOCK_SOURCE, 0x01, 0x03, 0x03, 0x00, 0x00,
+        0x09, USB_DT_INTERFACE, 0x01, 0x00, 0x00, USB_CLASS_AUDIO, USB_SUBCLASS_AUDIOSTREAMING, UAC_VERSION_2, 0x00,
+        0x09, USB_DT_INTERFACE, 0x01, 0x01, 0x02, USB_CLASS_AUDIO, USB_SUBCLASS_AUDIOSTREAMING, UAC_VERSION_2, 0x00,
+        0x10, USB_DT_CS_INTERFACE, UAC2_AS_GENERAL, 0x01, 0x00, 0x01, 0x01, 0x00, 0x00, 0x00, 0x02, 0x03, 0x00, 0x00, 0x00, 0x00,
+        0x06, USB_DT_CS_INTERFACE, UAC2_AS_FORMAT_TYPE, 0x01, 0x04, 0x18,
+        0x07, USB_DT_ENDPOINT, 0x01, 0x05, 0x00, 0x02, 0x01, /* EP OUT, MaxPacket 512, Interval 1 */
+        0x07, USB_DT_ENDPOINT, 0x81, 0x11, 0x04, 0x00, 0x04  /* EP IN feedback, MaxPacket 4 (16.16 HS) */
+    };
+    uac_device_info_t hs_fb4_info;
+    TEST_CHECK(uac_parse_descriptors(uac2_hs_fb4_desc, sizeof(uac2_hs_fb4_desc), &hs_fb4_info) == 0);
+    TEST_CHECK(hs_fb4_info.is_high_speed == true);
+
+    /* UAC 2.0 High-Speed with bInterval=2, max_packet=512 (no feedback) MUST be classified as High-Speed */
+    uint8_t uac2_hs_int2_desc[] = {
+        0x09, USB_DT_INTERFACE, 0x00, 0x00, 0x00, USB_CLASS_AUDIO, USB_SUBCLASS_AUDIOCONTROL, UAC_VERSION_2, 0x00,
+        0x09, USB_DT_CS_INTERFACE, UAC2_AC_HEADER, 0x00, 0x02, 0x01, 0x11, 0x00, 0x00,
+        0x08, USB_DT_CS_INTERFACE, UAC2_AC_CLOCK_SOURCE, 0x01, 0x03, 0x03, 0x00, 0x00,
+        0x09, USB_DT_INTERFACE, 0x01, 0x00, 0x00, USB_CLASS_AUDIO, USB_SUBCLASS_AUDIOSTREAMING, UAC_VERSION_2, 0x00,
+        0x09, USB_DT_INTERFACE, 0x01, 0x01, 0x01, USB_CLASS_AUDIO, USB_SUBCLASS_AUDIOSTREAMING, UAC_VERSION_2, 0x00,
+        0x10, USB_DT_CS_INTERFACE, UAC2_AS_GENERAL, 0x01, 0x00, 0x01, 0x01, 0x00, 0x00, 0x00, 0x02, 0x03, 0x00, 0x00, 0x00, 0x00,
+        0x06, USB_DT_CS_INTERFACE, UAC2_AS_FORMAT_TYPE, 0x01, 0x04, 0x18,
+        0x07, USB_DT_ENDPOINT, 0x01, 0x05, 0x00, 0x02, 0x02  /* EP OUT, MaxPacket 512, Interval 2 */
+    };
+    uac_device_info_t hs_int2_info;
+    TEST_CHECK(uac_parse_descriptors(uac2_hs_int2_desc, sizeof(uac2_hs_int2_desc), &hs_int2_info) == 0);
+    TEST_CHECK(hs_int2_info.is_high_speed == true);
+
+    /* UAC 2.0 Full-Speed with bInterval=1, max_packet=384, 3-byte feedback MUST stay Full-Speed */
+    uint8_t uac2_fs_desc[] = {
+        0x09, USB_DT_INTERFACE, 0x00, 0x00, 0x00, USB_CLASS_AUDIO, USB_SUBCLASS_AUDIOCONTROL, UAC_VERSION_2, 0x00,
+        0x09, USB_DT_CS_INTERFACE, UAC2_AC_HEADER, 0x00, 0x02, 0x01, 0x11, 0x00, 0x00,
+        0x08, USB_DT_CS_INTERFACE, UAC2_AC_CLOCK_SOURCE, 0x01, 0x03, 0x03, 0x00, 0x00,
+        0x09, USB_DT_INTERFACE, 0x01, 0x00, 0x00, USB_CLASS_AUDIO, USB_SUBCLASS_AUDIOSTREAMING, UAC_VERSION_2, 0x00,
+        0x09, USB_DT_INTERFACE, 0x01, 0x01, 0x02, USB_CLASS_AUDIO, USB_SUBCLASS_AUDIOSTREAMING, UAC_VERSION_2, 0x00,
+        0x10, USB_DT_CS_INTERFACE, UAC2_AS_GENERAL, 0x01, 0x00, 0x01, 0x01, 0x00, 0x00, 0x00, 0x02, 0x03, 0x00, 0x00, 0x00, 0x00,
+        0x06, USB_DT_CS_INTERFACE, UAC2_AS_FORMAT_TYPE, 0x01, 0x04, 0x18,
+        0x07, USB_DT_ENDPOINT, 0x01, 0x05, 0x80, 0x01, 0x01, /* EP OUT, MaxPacket 384, Interval 1 */
+        0x07, USB_DT_ENDPOINT, 0x81, 0x11, 0x03, 0x00, 0x01  /* EP IN feedback, MaxPacket 3 (10.14 FS) */
+    };
+    uac_device_info_t fs_info;
+    TEST_CHECK(uac_parse_descriptors(uac2_fs_desc, sizeof(uac2_fs_desc), &fs_info) == 0);
+    TEST_CHECK(fs_info.is_high_speed == false);
+
     printf("[PASS] UAC 2.0 Descriptor Parsing Passed.\n\n");
 }
 
@@ -1076,6 +1124,33 @@ static void test_dsd_engine(void) {
         free(ldff);
     }
 
+    /* Bad DSF sample rates (too low / non-multiple-of-16) must be rejected */
+    int low_dsf_fd = make_dsf_fd(48000u, 64, 0x69, 0x69);
+    TEST_CHECK(low_dsf_fd >= 0);
+    if (low_dsf_fd >= 0) {
+        TEST_CHECK(dsd_engine_open_fd(d, low_dsf_fd) == -1);
+        TEST_CHECK(fd_is_closed(low_dsf_fd));
+    }
+    int odd_dsf_fd = make_dsf_fd(2822401u, 64, 0x69, 0x69);
+    TEST_CHECK(odd_dsf_fd >= 0);
+    if (odd_dsf_fd >= 0) {
+        TEST_CHECK(dsd_engine_open_fd(d, odd_dsf_fd) == -1);
+        TEST_CHECK(fd_is_closed(odd_dsf_fd));
+    }
+
+    /* DoP with subslot==4 and bit_depth==16 MUST be rejected */
+    int dop_chk_fd = make_dsf_fd(2822400u, 64, 0x55, 0xAA);
+    TEST_CHECK(dop_chk_fd >= 0);
+    if (dop_chk_fd >= 0) {
+        dsd_engine_set_output_mode(d, DSD_OUTPUT_DOP);
+        TEST_CHECK(dsd_engine_open_fd(d, dop_chk_fd) == 0);
+        dsd_engine_set_dac_format(d, 4, 16);
+        uint8_t out_chk[32];
+        memset(out_chk, 0x5A, sizeof(out_chk));
+        TEST_CHECK(dsd_engine_read_dop_frames(d, out_chk, 4) == 0);
+        for (size_t k = 0; k < sizeof(out_chk); k++) TEST_CHECK(out_chk[k] == 0x5A);
+    }
+
     /* Bad DSF closes fd */
     const uint8_t garbage[] = "NOT_DSD";
     int bad_fd = create_temp_fd(garbage, sizeof(garbage));
@@ -1578,6 +1653,22 @@ static void test_convolver(void) {
         close(bad_wav);
         TEST_CHECK(!bc.has_ir);
         convolver_destroy(&bc);
+    }
+
+    /* Reject IEEE float WAV with huge (>1e6), Inf, or NaN samples */
+    float bad_vals[3] = { 2.0e6f, INFINITY, NAN };
+    for (int bi = 0; bi < 3; bi++) {
+        float bad_ir[4] = { bad_vals[bi], 0.0f, 0.0f, 0.0f };
+        int bw = make_wav_fd(48000, 2, 32, 3, (const uint8_t*)bad_ir, sizeof(bad_ir));
+        TEST_CHECK(bw >= 0);
+        if (bw >= 0) {
+            convolver_t bc;
+            convolver_init(&bc, 48000);
+            TEST_CHECK(convolver_load_wav_fd(&bc, bw, 48000) == -1);
+            close(bw);
+            TEST_CHECK(!bc.has_ir);
+            convolver_destroy(&bc);
+        }
     }
 
     convolver_destroy(&ref);
